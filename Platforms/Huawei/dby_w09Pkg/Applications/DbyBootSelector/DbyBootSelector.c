@@ -37,6 +37,7 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiLib.h>
+#include <Library/UefiRuntimeServicesTableLib.h>   /* gRT —— 读 DbySdDiag 变量要用 */
 
 #include <Protocol/DevicePath.h>
 #include <Protocol/FirmwareVolume2.h>
