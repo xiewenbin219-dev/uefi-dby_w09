@@ -1,0 +1,581 @@
+/** @file
+  DbyBootSelector —— DBY-W09 独立的 UEFI 启动选择器。
+
+  【它解决什么问题】
+  Mu-Silicium 的 BDS 在本机 BootOrder 为空、EnterBootManager 恒 FALSE，
+  所以在「找不到可启动系统」时只能直接进 UniXNU。本 App 作为一个**独立启动项**
+  提供额外能力：
+
+    1. 扫描所有 SimpleFileSystem（U 盘、TF 卡、内部存储分区）上的 *.efi
+       文件，列成菜单供选择并启动；
+    2. 保留「Boot UniXNU (iOS)」入口 —— 从 FV 取出 UniXNU.efi 直接运行；
+    3. 提供 Exit 返回上一层。
+
+  【防卡死设计 —— 每一层都有硬上限】
+  * 扫描目录深度    <= MAX_SCAN_DEPTH  (3)
+  * 单目录条目数    <= MAX_DIR_ENTRIES (256)
+  * 收集启动项总数  <= MAX_ITEMS       (24)
+  * 路径长度        <= MAX_PATH_LEN    (220)
+  * 按键等待        <= KEY_TIMEOUT_SEC (60s)，超时自动返回
+  * OpenVolume 失败 / Read 失败 → 直接跳过或 break，绝不重试
+  * 启动失败 → 提示 3 秒后回菜单，不 CpuDeadLoop、不 ResetSystem
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+
+#include <Uefi.h>
+
+#include <Guid/FileInfo.h>
+#include <Pi/PiFirmwareFile.h>
+
+#include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>
+#include <Library/DebugLib.h>
+#include <Library/DevicePathLib.h>
+#include <Library/MemoryAllocationLib.h>
+#include <Library/PrintLib.h>
+#include <Library/UefiBootServicesTableLib.h>
+#include <Library/UefiLib.h>
+
+#include <Protocol/DevicePath.h>
+#include <Protocol/FirmwareVolume2.h>
+#include <Protocol/LoadedImage.h>
+#include <Protocol/SimpleFileSystem.h>
+#include <Protocol/SimpleTextIn.h>
+#include <Protocol/SimpleTextOut.h>
+
+/* ---------------- 硬上限 ---------------- */
+#define MAX_ITEMS        24
+#define MAX_PATH_LEN     220
+#define MAX_SCAN_DEPTH   3
+#define MAX_DIR_ENTRIES  256
+#define KEY_TIMEOUT_SEC  60
+#define POLL_STALL_US    50000      /* 50 ms */
+#define DIR_BUF_SIZE     (4 * 1024)
+
+/* UniXNU Application 的 FILE_GUID（与 UniXNUPkg/Application/UniXNU/UniXNU.inf 一致） */
+STATIC CONST EFI_GUID  mUniXNUAppFileGuid = {
+  0x9B665204, 0xA133, 0x47A2, { 0x93, 0x96, 0x9E, 0x2B, 0x37, 0x0A, 0x4E, 0x25 }
+};
+
+typedef struct {
+  EFI_HANDLE  FsHandle;
+  CHAR16      Path[MAX_PATH_LEN];
+  CHAR16      Label[80];
+} DBY_BOOT_ITEM;
+
+STATIC DBY_BOOT_ITEM  mItems[MAX_ITEMS];
+STATIC UINTN          mItemCount = 0;
+
+/* 菜单项：mItems[0..mItemCount-1] 是扫到的 EFI；后面是固定项 */
+STATIC CONST CHAR16  *mFixedUniXNU = L"Boot UniXNU (iOS / macOS)";
+STATIC CONST CHAR16  *mFixedExit   = L"Exit (return to firmware)";
+
+STATIC
+BOOLEAN
+IsEfiFileName (
+  IN CONST CHAR16  *Name
+  )
+{
+  UINTN  Len;
+
+  if (Name == NULL) {
+    return FALSE;
+  }
+
+  Len = StrLen (Name);
+  if (Len < 5) {
+    return FALSE;
+  }
+
+  return (BOOLEAN)(
+            (Name[Len - 4] == L'.') &&
+            ((Name[Len - 3] == L'e') || (Name[Len - 3] == L'E')) &&
+            ((Name[Len - 2] == L'f') || (Name[Len - 2] == L'F')) &&
+            ((Name[Len - 1] == L'i') || (Name[Len - 1] == L'I'))
+            );
+}
+
+STATIC
+BOOLEAN
+IsDotEntry (
+  IN CONST CHAR16  *Name
+  )
+{
+  if (Name == NULL) {
+    return TRUE;
+  }
+
+  if (StrCmp (Name, L".") == 0) {
+    return TRUE;
+  }
+
+  if (StrCmp (Name, L"..") == 0) {
+    return TRUE;
+  }
+
+  return FALSE;
+}
+
+STATIC
+VOID
+ScanDirectory (
+  IN EFI_HANDLE          FsHandle,
+  IN EFI_FILE_PROTOCOL   *Dir,
+  IN CONST CHAR16        *Prefix,
+  IN UINTN               Depth
+  )
+{
+  EFI_STATUS     Status;
+  VOID           *Buf;
+  UINTN          BufSize;
+  UINTN          Entries;
+  EFI_FILE_INFO  *Info;
+  UINTN          PrefixLen;
+
+  if ((Dir == NULL) || (Depth > MAX_SCAN_DEPTH) || (mItemCount >= MAX_ITEMS)) {
+    return;
+  }
+
+  Buf = AllocatePool (DIR_BUF_SIZE);
+  if (Buf == NULL) {
+    return;
+  }
+
+  PrefixLen = StrLen (Prefix);
+  Entries   = 0;
+
+  for ( ; Entries < MAX_DIR_ENTRIES; Entries++) {
+    BufSize = DIR_BUF_SIZE;
+    Status  = Dir->Read (Dir, &BufSize, Buf);
+    if (EFI_ERROR (Status) || (BufSize == 0)) {
+      break;            /* 读失败或读到头 —— 直接结束，不重试 */
+    }
+
+    Info = (EFI_FILE_INFO *)Buf;
+    if (IsDotEntry (Info->FileName)) {
+      continue;
+    }
+
+    if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0) {
+      /* 子目录：递归，但受深度限制 */
+      EFI_FILE_PROTOCOL  *Child;
+      CHAR16              ChildPath[MAX_PATH_LEN];
+
+      if (Depth + 1 > MAX_SCAN_DEPTH) {
+        continue;
+      }
+
+      /* 拼接子目录路径，超长就跳过 */
+      if (PrefixLen + StrLen (Info->FileName) + 2 >= MAX_PATH_LEN) {
+        continue;
+      }
+
+      StrCopy (ChildPath, Prefix);
+      StrCat  (ChildPath, L"\\");
+      StrCat  (ChildPath, Info->FileName);
+
+      Child  = NULL;
+      Status = Dir->Open (Dir, &Child, Info->FileName, EFI_FILE_MODE_READ, 0);
+      if (!EFI_ERROR (Status) && (Child != NULL)) {
+        ScanDirectory (FsHandle, Child, ChildPath, Depth + 1);
+        Child->Close (Child);
+      }
+    } else if (IsEfiFileName (Info->FileName)) {
+      /* 命中 EFI 文件 */
+      if (mItemCount >= MAX_ITEMS) {
+        break;
+      }
+
+      if (PrefixLen + StrLen (Info->FileName) + 2 >= MAX_PATH_LEN) {
+        continue;
+      }
+
+      mItems[mItemCount].FsHandle = FsHandle;
+      StrCopy (mItems[mItemCount].Path, Prefix);
+      StrCat  (mItems[mItemCount].Path, L"\\");
+      StrCat  (mItems[mItemCount].Path, Info->FileName);
+
+      /* 标签：目录末段 + 文件名，太长就截断 */
+      UnicodeSPrint (
+        mItems[mItemCount].Label,
+        sizeof (mItems[mItemCount].Label),
+        L"%s",
+        Info->FileName
+        );
+
+      mItemCount++;
+    }
+  }
+
+  FreePool (Buf);
+}
+
+STATIC
+VOID
+CollectBootItems (
+  VOID
+  )
+{
+  EFI_STATUS                       Status;
+  EFI_HANDLE                      *Handles;
+  UINTN                            Count;
+  UINTN                            Index;
+  EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
+  EFI_FILE_PROTOCOL               *Root;
+
+  mItemCount = 0;
+  Handles    = NULL;
+  Count      = 0;
+
+  Status = gBS->LocateHandleBuffer (
+                  ByProtocol,
+                  &gEfiSimpleFileSystemProtocolGuid,
+                  NULL,
+                  &Count,
+                  &Handles
+                  );
+  if (EFI_ERROR (Status) || (Handles == NULL)) {
+    return;
+  }
+
+  for (Index = 0; (Index < Count) && (mItemCount < MAX_ITEMS); Index++) {
+    Fs   = NULL;
+    Root = NULL;
+
+    Status = gBS->HandleProtocol (
+                    Handles[Index],
+                    &gEfiSimpleFileSystemProtocolGuid,
+                    (VOID **)&Fs
+                    );
+    if (EFI_ERROR (Status) || (Fs == NULL)) {
+      continue;
+    }
+
+    Status = Fs->OpenVolume (Fs, &Root);
+    if (EFI_ERROR (Status) || (Root == NULL)) {
+      continue;         /* 这个分区打不开 —— 跳过，不影响其它 */
+    }
+
+    ScanDirectory (Handles[Index], Root, L"", 0);
+    Root->Close (Root);
+  }
+
+  FreePool (Handles);
+}
+
+STATIC
+UINTN
+TotalItemCount (
+  VOID
+  )
+{
+  return mItemCount + 2;      /* + UniXNU + Exit */
+}
+
+STATIC
+VOID
+DrawMenu (
+  IN UINTN  Selected
+  )
+{
+  UINTN   Index;
+  UINTN   Total;
+  CHAR16  Line[160];
+
+  Total = TotalItemCount ();
+
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+  gST->ConOut->ClearScreen (gST->ConOut);
+
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n  === DBY-W09 Boot Selector ===\r\n\r\n");
+
+  for (Index = 0; Index < Total; Index++) {
+    if (Index == Selected) {
+      gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
+    } else {
+      gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+    }
+
+    if (Index < mItemCount) {
+      UnicodeSPrint (Line, sizeof (Line), L"  %2d. %-60s\r\n", (UINT32)(Index + 1), mItems[Index].Label);
+    } else if (Index == mItemCount) {
+      UnicodeSPrint (Line, sizeof (Line), L"  %2d. %-60s\r\n", (UINT32)(Index + 1), mFixedUniXNU);
+    } else {
+      UnicodeSPrint (Line, sizeof (Line), L"  %2d. %-60s\r\n", (UINT32)(Index + 1), mFixedExit);
+    }
+
+    gST->ConOut->OutputString (gST->ConOut, Line);
+  }
+
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+  gST->ConOut->OutputString (
+                 gST->ConOut,
+                 L"\r\n  Volume+ / Volume-  : move\r\n"
+                 L"  Power              : confirm\r\n"
+                 );
+  UnicodeSPrint (Line, sizeof (Line), L"  (auto-exit in %d s if idle)\r\n", (UINT32)KEY_TIMEOUT_SEC);
+  gST->ConOut->OutputString (gST->ConOut, Line);
+}
+
+/**
+  等待一次按键。返回 TRUE 表示拿到按键，FALSE 表示超时。
+ */
+STATIC
+BOOLEAN
+WaitForKey (
+  OUT EFI_INPUT_KEY  *Key
+  )
+{
+  EFI_STATUS  Status;
+  UINTN       ElapsedMs;
+
+  ElapsedMs = 0;
+
+  while (ElapsedMs < KEY_TIMEOUT_SEC * 1000) {
+    Status = gST->ConIn->ReadKeyStroke (gST->ConIn, Key);
+    if (!EFI_ERROR (Status)) {
+      return TRUE;
+    }
+
+    gBS->Stall (POLL_STALL_US);
+    ElapsedMs += POLL_STALL_US / 1000;
+  }
+
+  return FALSE;
+}
+
+/**
+  从 FV 里取出 UniXNU.efi 并启动。
+ */
+STATIC
+EFI_STATUS
+LaunchUniXNU (
+  IN EFI_HANDLE  AppImageHandle
+  )
+{
+  EFI_STATUS                     Status;
+  EFI_HANDLE                    *Handles;
+  UINTN                          Count;
+  UINTN                          Index;
+  EFI_FIRMWARE_VOLUME2_PROTOCOL *Fv;
+  UINTN                          Size;
+  VOID                          *Buffer;
+  VOID                          *ImageBuffer;
+  EFI_HANDLE                     ImageHandle;
+  UINT32                         AuthenticationStatus;
+
+  Handles = NULL;
+  Count   = 0;
+
+  Status = gBS->LocateHandleBuffer (
+                  ByProtocol,
+                  &gEfiFirmwareVolume2ProtocolGuid,
+                  NULL,
+                  &Count,
+                  &Handles
+                  );
+  if (EFI_ERROR (Status) || (Handles == NULL)) {
+    return Status;
+  }
+
+  Status = EFI_NOT_FOUND;
+
+  for (Index = 0; Index < Count; Index++) {
+    Fv = NULL;
+    Status = gBS->HandleProtocol (
+                    Handles[Index],
+                    &gEfiFirmwareVolume2ProtocolGuid,
+                    (VOID **)&Fv
+                    );
+    if (EFI_ERROR (Status) || (Fv == NULL)) {
+      continue;
+    }
+
+    Buffer = NULL;
+    Size   = 0;
+    Status = Fv->ReadSection (
+                   Fv,
+                   &mUniXNUAppFileGuid,
+                   EFI_SECTION_PE32,
+                   0,
+                   &Buffer,
+                   &Size,
+                   &AuthenticationStatus
+                   );
+    if (EFI_ERROR (Status) || (Buffer == NULL) || (Size == 0)) {
+      continue;
+    }
+
+    ImageBuffer = AllocatePool (Size);
+    if (ImageBuffer == NULL) {
+      FreePool (Buffer);
+      Status = EFI_OUT_OF_RESOURCES;
+      break;
+    }
+
+    CopyMem (ImageBuffer, Buffer, Size);
+    FreePool (Buffer);
+
+    ImageHandle = NULL;
+    Status      = gBS->LoadImage (TRUE, AppImageHandle, NULL, ImageBuffer, Size, &ImageHandle);
+    if (EFI_ERROR (Status)) {
+      FreePool (ImageBuffer);
+      continue;
+    }
+
+    gBS->StartImage (ImageHandle, NULL, NULL);
+    gBS->UnloadImage (ImageHandle);
+    FreePool (ImageBuffer);
+    Status = EFI_SUCCESS;
+    break;
+  }
+
+  FreePool (Handles);
+  return Status;
+}
+
+/**
+  从文件路径启动一个 EFI。
+ */
+STATIC
+EFI_STATUS
+LaunchFileItem (
+  IN EFI_HANDLE  AppImageHandle,
+  IN UINTN       Index
+  )
+{
+  EFI_STATUS                Status;
+  EFI_DEVICE_PATH_PROTOCOL  *Dp;
+  EFI_HANDLE                ImageHandle;
+
+  if (Index >= mItemCount) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Dp = FileDevicePath (mItems[Index].FsHandle, mItems[Index].Path);
+  if (Dp == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  ImageHandle = NULL;
+  Status      = gBS->LoadImage (TRUE, AppImageHandle, Dp, NULL, 0, &ImageHandle);
+  FreePool (Dp);
+
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  gBS->StartImage (ImageHandle, NULL, NULL);
+  gBS->UnloadImage (ImageHandle);
+
+  return EFI_SUCCESS;
+}
+
+STATIC
+VOID
+ShowNotice (
+  IN CONST CHAR16  *Text
+  )
+{
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n  ");
+  gST->ConOut->OutputString (gST->ConOut, (CHAR16 *)(UINTN)Text);
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n");
+  gBS->Stall (3000000);     /* 最多停 3 秒，绝不无限等 */
+}
+
+EFI_STATUS
+EFIAPI
+DbyBootSelectorMain (
+  IN EFI_HANDLE        ImageHandle,
+  IN EFI_SYSTEM_TABLE  *SystemTable
+  )
+{
+  EFI_STATUS       Status;
+  EFI_INPUT_KEY    Key;
+  UINTN            Selected;
+  UINTN            Total;
+  BOOLEAN          GotKey;
+
+  Selected = 0;
+
+  /* 扫一次。任何失败都只是"没扫到东西"，不会阻塞菜单 */
+  CollectBootItems ();
+
+  Total = TotalItemCount ();
+
+  for ( ; ; ) {
+    DrawMenu (Selected);
+
+    GotKey = WaitForKey (&Key);
+    if (!GotKey) {
+      /* 空闲超时 —— 安全退出，交回固件 */
+      return EFI_SUCCESS;
+    }
+
+    if (Key.ScanCode == SCAN_UP) {
+      Selected = (Selected == 0) ? (Total - 1) : (Selected - 1);
+      continue;
+    }
+
+    if (Key.ScanCode == SCAN_DOWN) {
+      Selected = (Selected + 1) % Total;
+      continue;
+    }
+
+    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.ScanCode == SCAN_ESC)) {
+      break;
+    }
+  }
+
+  if ((Key.ScanCode == SCAN_ESC) && (Key.UnicodeChar == CHAR_NULL)) {
+    return EFI_SUCCESS;
+  }
+
+  if (Selected < mItemCount) {
+    Status = LaunchFileItem (ImageHandle, Selected);
+    if (EFI_ERROR (Status)) {
+      ShowNotice (L"Failed to launch that EFI image. Returning to menu.");
+    }
+  } else if (Selected == mItemCount) {
+    Status = LaunchUniXNU (ImageHandle);
+    if (EFI_ERROR (Status)) {
+      ShowNotice (L"UniXNU not found in firmware volume. Returning to menu.");
+    }
+  } else {
+    return EFI_SUCCESS;
+  }
+
+  /* 启动返回后重新扫描并回到菜单（不退出、不死循环空转） */
+  mItemCount = 0;
+  CollectBootItems ();
+  Total = TotalItemCount ();
+  if (Selected >= Total) {
+    Selected = 0;
+  }
+
+  for ( ; ; ) {
+    DrawMenu (Selected);
+    GotKey = WaitForKey (&Key);
+    if (!GotKey) {
+      return EFI_SUCCESS;
+    }
+
+    if (Key.ScanCode == SCAN_UP) {
+      Selected = (Selected == 0) ? (Total - 1) : (Selected - 1);
+      continue;
+    }
+
+    if (Key.ScanCode == SCAN_DOWN) {
+      Selected = (Selected + 1) % Total;
+      continue;
+    }
+
+    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.ScanCode == SCAN_ESC)) {
+      break;
+    }
+  }
+
+  return EFI_SUCCESS;
+}
