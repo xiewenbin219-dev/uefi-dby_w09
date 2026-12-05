@@ -72,6 +72,44 @@ STATIC UINTN          mItemCount = 0;
 STATIC CONST CHAR16  *mFixedUniXNU = L"Boot UniXNU (iOS / macOS)";
 STATIC CONST CHAR16  *mFixedExit   = L"Exit (return to firmware)";
 
+//
+// Mu 的 BaseLib.h 不导出 StrCpy / StrCat，这里手写，避免依赖不存在的符号。
+//
+STATIC
+VOID
+DbyCopyStr (
+  OUT CHAR16       *Dest,
+  IN  CONST CHAR16 *Src
+  )
+{
+  UINTN  i;
+
+  i = 0;
+  do {
+    Dest[i] = Src[i];
+  } while (Src[i++] != L'\0');
+}
+
+STATIC
+VOID
+DbyCatStr (
+  IN OUT CHAR16       *Dest,
+  IN     CONST CHAR16 *Src
+  )
+{
+  UINTN  i;
+
+  i = 0;
+  while (Dest[i] != L'\0') {
+    i++;
+  }
+  while (Src[0] != L'\0') {
+    Dest[i++] = Src[0];
+    Src++;
+  }
+  Dest[i] = L'\0';
+}
+
 STATIC
 BOOLEAN
 IsEfiFileName (
@@ -172,9 +210,9 @@ ScanDirectory (
         continue;
       }
 
-      StrCpy (ChildPath, Prefix);
-      StrCat  (ChildPath, L"\\");
-      StrCat  (ChildPath, Info->FileName);
+      DbyCopyStr (ChildPath, Prefix);
+      DbyCatStr  (ChildPath, L"\\");
+      DbyCatStr  (ChildPath, Info->FileName);
 
       Child  = NULL;
       Status = Dir->Open (Dir, &Child, Info->FileName, EFI_FILE_MODE_READ, 0);
@@ -193,9 +231,9 @@ ScanDirectory (
       }
 
       mItems[mItemCount].FsHandle = FsHandle;
-      StrCpy (mItems[mItemCount].Path, Prefix);
-      StrCat  (mItems[mItemCount].Path, L"\\");
-      StrCat  (mItems[mItemCount].Path, Info->FileName);
+      DbyCopyStr (mItems[mItemCount].Path, Prefix);
+      DbyCatStr  (mItems[mItemCount].Path, L"\\");
+      DbyCatStr  (mItems[mItemCount].Path, Info->FileName);
 
       /* 标签：目录末段 + 文件名，太长就截断 */
       UnicodeSPrint (
