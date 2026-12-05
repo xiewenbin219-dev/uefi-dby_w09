@@ -22,6 +22,7 @@
 [LibraryClasses]
   UefiApplicationEntryPoint
   UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
   UefiLib
   BaseLib
   BaseMemoryLib
@@ -44,6 +45,7 @@
 # 早一版误写进 [Protocols]，build 报 error 4000。
 #
 [Guids]
+  gEfiGlobalVariableGuid
   gEfiFileInfoGuid
   #
   # 诊断用：读卷标 / 容量
