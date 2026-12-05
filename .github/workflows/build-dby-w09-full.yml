@@ -79,6 +79,33 @@ jobs:
           ins_before(dxe, "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
                      "  INF " + MISC_INF, MISC_INF)
 
+          # ---- dsc [LibraryClasses]: Shell.inf 的依赖库 ----
+          SHELL_LIBS = [
+              ("ShellCommandLib",  "ShellPkg/Library/UefiShellCommandLib/UefiShellCommandLib.inf"),
+              ("ShellLib",         "ShellPkg/Library/UefiShellLib/UefiShellLib.inf"),
+              ("FileHandleLib",    "MdePkg/Library/UefiFileHandleLib/UefiFileHandleLib.inf"),
+              ("OrderedCollectionLib",
+               "MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf"),
+              ("SortLib",          "MdeModulePkg/Library/UefiSortLib/UefiSortLib.inf"),
+              ("HandleParsingLib", "ShellPkg/Library/UefiHandleParsingLib/UefiHandleParsingLib.inf"),
+          ]
+          s = open(dsc, encoding="utf-8").read()
+          lib_anchor = "  MemoryMapLib|dby_w09Pkg/Library/MemoryMapLib/MemoryMapLib.inf"
+          if lib_anchor not in s:
+              sys.exit("LibraryClasses anchor not found in dsc")
+          block = ""
+          for cls, inf in SHELL_LIBS:
+              if (cls + "|") not in s:
+                  block += f"  {cls}|{inf}\n"
+          if block:
+              i = s.find(lib_anchor)
+              e = s.find("\n", i) + 1
+              s = s[:e] + block + s[e:]
+              open(dsc, "w", encoding="utf-8").write(s)
+              print("dsc LibraryClasses: added " + str(block.count(chr(10))) + " shell libs")
+          else:
+              print("dsc LibraryClasses: shell libs already present")
+
           fdf = "Platforms/Huawei/dby_w09Pkg/dby_w09.fdf"
           ins_after(fdf, "  INF UniXNUPkg/Application/UniXNU/UniXNU.inf",
                     "  INF " + APP_INF, APP_INF)
