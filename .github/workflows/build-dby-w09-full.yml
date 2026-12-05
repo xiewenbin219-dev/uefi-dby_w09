@@ -38,7 +38,7 @@ jobs:
           fi
           echo "--- dec ok ---"
 
-      - name: Wire DbyMiscClearDxe, DbyBootSelector, Shell, UsbMouse
+      - name: Wire DbyMiscClearDxe, DbyBootSelector, Shell
         run: |
           python3 - <<'PYEOF'
           import sys
@@ -46,8 +46,6 @@ jobs:
           MISC_INF   = "dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf"
           APP_INF    = "dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf"
           SHELL_INF  = "ShellPkg/Application/Shell/Shell.inf"
-          MOUSE_INF  = "MdeModulePkg/Bus/Usb/UsbMouseDxe/UsbMouseDxe.inf"
-          MOUSE2_INF = "MdeModulePkg/Bus/Usb/UsbMouseAbsolutePointerDxe/UsbMouseAbsolutePointerDxe.inf"
 
           def ins_after(path, anchor, line, marker):
               s = open(path, encoding="utf-8").read()
@@ -76,15 +74,10 @@ jobs:
           ins_after(dsc, "  dby_w09/AcpiTables.inf", "  " + MISC_INF, MISC_INF)
           ins_after(dsc, "  " + MISC_INF,          "  " + APP_INF,  APP_INF)
           ins_after(dsc, "  " + APP_INF,           "  " + SHELL_INF, SHELL_INF)
-          ins_after(dsc, "  " + SHELL_INF,         "  " + MOUSE_INF, MOUSE_INF)
-          ins_after(dsc, "  " + MOUSE_INF,         "  " + MOUSE2_INF, MOUSE2_INF)
 
           dxe = "Platforms/Huawei/dby_w09Pkg/Include/DXE.inc"
           ins_before(dxe, "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
                      "  INF " + MISC_INF, MISC_INF)
-          ins_after(dxe, "  INF MdeModulePkg/Bus/Usb/UsbKbDxe/UsbKbDxe.inf",
-                    "  INF " + MOUSE_INF, MOUSE_INF)
-          ins_after(dxe, "  INF " + MOUSE_INF, "  INF " + MOUSE2_INF, MOUSE2_INF)
 
           fdf = "Platforms/Huawei/dby_w09Pkg/dby_w09.fdf"
           ins_after(fdf, "  INF UniXNUPkg/Application/UniXNU/UniXNU.inf",
@@ -92,9 +85,9 @@ jobs:
           ins_after(fdf, "  INF " + APP_INF, "  INF " + SHELL_INF, SHELL_INF)
           PYEOF
           echo "=== dsc ==="
-          sed -n '/^\[Components\]/,/^\[/p' Platforms/Huawei/dby_w09Pkg/dby_w09.dsc | grep -E "Dby|Shell\.inf|UsbMouse|AcpiTables" | head
+          sed -n '/^\[Components\]/,/^\[/p' Platforms/Huawei/dby_w09Pkg/dby_w09.dsc | grep -E "Dby|Shell\.inf|AcpiTables" | head
           echo "=== DXE.inc ==="
-          grep -n "DbyMiscClear\|UsbMouse" Platforms/Huawei/dby_w09Pkg/Include/DXE.inc
+          grep -n "DbyMiscClear" Platforms/Huawei/dby_w09Pkg/Include/DXE.inc
           echo "=== fdf ==="
           grep -n "DbyBootSelector\|Shell\.inf\|UniXNU/UniXNU" Platforms/Huawei/dby_w09Pkg/dby_w09.fdf
 
@@ -112,7 +105,7 @@ jobs:
           echo
           echo "=== FV 内 FFS 总数 ==="
           grep -cE "^0x[0-9A-Fa-f]+ " Build/dby_w09Pkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt || true
-          echo "（此前无 Shell/鼠标时为 107）"
+          echo "（此前无 Shell 时为 107）"
           echo
           echo "=== 产物 ==="
           ls -la Mu-* 2>/dev/null || echo "no Mu-* produced"
