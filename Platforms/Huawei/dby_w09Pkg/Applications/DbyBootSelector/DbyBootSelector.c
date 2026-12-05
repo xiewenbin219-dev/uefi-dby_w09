@@ -47,6 +47,7 @@
 #include <Protocol/SimpleTextOut.h>
 #include <Protocol/DevicePathToText.h>
 #include <Protocol/BlockIo.h>
+#include <Guid/GlobalVariable.h>
 
 /* ---------------- 硬上限 ---------------- */
 #define MAX_ITEMS        24
@@ -403,6 +404,35 @@ DbyW09DiagFs (
 //   有 BlockIo 但没有对应的 SimpleFileSystem  → 卡枚举出来了，缺 PartitionDxe/Fat
 //   压根没有 SD 相关 BlockIo                  → SdccDxe 这一层就没工作
 //
+//
+// 读 DbySdccDxe 留下的诊断变量。
+// 那个驱动跑在 BDS 之前、本机没串口、ConOut 也没就绪，所以它把结果写进 UEFI 变量，
+// 我们在这里取出来显示。
+//
+STATIC
+VOID
+DbyW09DiagSdcc (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  CHAR16      Buf[256];
+  UINTN       Size;
+
+  ZeroMem (Buf, sizeof (Buf));
+  Size = sizeof (Buf) - sizeof (CHAR16);
+
+  Status = gRT->GetVariable (L"DbySdDiag", &gEfiGlobalVariableGuid, NULL, &Size, Buf);
+  if (EFI_ERROR (Status)) {
+    DbyDiagAppend (L"  [sdcc] (no DbySdDiag var -> DbySdccDxe never ran)\r\n");
+    return;
+  }
+
+  DbyDiagAppend (L"  [sdcc] ");
+  DbyDiagAppend (Buf);
+  DbyDiagAppend (L"\r\n");
+}
+
 STATIC
 VOID
 DbyW09DiagBlockIo (
@@ -526,7 +556,10 @@ CollectBootItems (
   mDiagLen       = 0;
   mDiagText[0]   = L'\0';
 
-  /* 先列块设备 —— 这一层决定 SD 卡到底枚举出来没有 */
+  /* 先看自研 SD 驱动的自检结果 */
+  DbyW09DiagSdcc ();
+
+  /* 再列块设备 —— 这一层决定 SD 卡到底枚举出来没有 */
   DbyW09DiagBlockIo ();
   Handles        = NULL;
   Count          = 0;
