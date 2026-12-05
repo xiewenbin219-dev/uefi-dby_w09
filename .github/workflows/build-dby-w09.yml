@@ -9,7 +9,7 @@ env:
 jobs:
   build:
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -20,11 +20,37 @@ jobs:
       - name: Show device config
         run: |
           echo "--- dby_w09.toml ---"
-          head -40 Resources/Configs/dby_w09.toml || true
-          echo "--- package ---"
+          head -30 Resources/Configs/dby_w09.toml || true
+          echo "--- package files ---"
           ls -la Platforms/Huawei/dby_w09Pkg || true
           echo "--- ACPI ---"
           ls -la Silicium-ACPI/Platforms/Huawei/dby_w09 || true
+
+      - name: Fix missing package declaration (dby_w09.dec)
+        run: |
+          # upstream WQSQW/uefi-dby_w09 never committed dby_w09Pkg/dby_w09.dec.
+          # Mu_Basecore DebugMacroCheckBuildPlugin.do_pre_build() calls
+          # edk2.GetContainingPackage(ACTIVE_PLATFORM); with no .dec it returns
+          # None and Path(None) raises TypeError -> build dies in pre-build.
+          DEC=Platforms/Huawei/dby_w09Pkg/dby_w09.dec
+          if [ ! -f "$DEC" ]; then
+            printf '%s\n' \
+              '##' \
+              '#  DBY-W09 - Huawei MatePad 11 (SM8250 / kona)' \
+              '#  Minimal package declaration, added by CI because upstream lacks it.' \
+              '##' \
+              '[Defines]' \
+              '  DEC_SPECIFICATION = 0x00010005' \
+              '  PACKAGE_NAME      = dby_w09Pkg' \
+              '  PACKAGE_GUID      = B4E1C2A7-9F63-4D85-8A1E-7C3D5B2F9E46' \
+              '  PACKAGE_VERSION   = 0.1' \
+              '' \
+              '[Includes]' \
+              '  Include' \
+              > "$DEC"
+          fi
+          echo "--- generated ---"
+          cat "$DEC"
 
       - name: Setup environment
         run: bash ./setup_env.sh -p apt
@@ -34,7 +60,10 @@ jobs:
 
       - name: List artefacts
         if: always()
-        run: ls -la Mu-* 2>/dev/null || echo "no Mu-* produced"
+        run: |
+          ls -la Mu-* 2>/dev/null || echo "no Mu-* produced"
+          echo "--- build dir ---"
+          ls -la Build/ 2>/dev/null | head -20 || true
 
       - name: Upload UEFI images
         if: always()
@@ -43,7 +72,7 @@ jobs:
           name: dby-w09-uefi
           path: |
             Mu-*
-            Build/dby_w09Pkg/*.log
-            Build/dby_w09Pkg/*.txt
+            Build/**/*.txt
+            Build/**/*.log
           compression-level: 9
           if-no-files-found: warn
