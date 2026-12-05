@@ -45,6 +45,7 @@ jobs:
 
           MISC_INF   = "dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf"
           APP_INF    = "dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf"
+          REG_INF    = "dby_w09Pkg/Drivers/DbyBootRegDxe/DbyBootRegDxe.inf"
 
           def ins_after(path, anchor, line, marker):
               s = open(path, encoding="utf-8").read()
@@ -72,10 +73,13 @@ jobs:
           dsc = "Platforms/Huawei/dby_w09Pkg/dby_w09.dsc"
           ins_after(dsc, "  dby_w09/AcpiTables.inf", "  " + MISC_INF, MISC_INF)
           ins_after(dsc, "  " + MISC_INF,          "  " + APP_INF,  APP_INF)
+          ins_after(dsc, "  " + APP_INF,           "  " + REG_INF,  REG_INF)
 
           dxe = "Platforms/Huawei/dby_w09Pkg/Include/DXE.inc"
           ins_before(dxe, "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
                      "  INF " + MISC_INF, MISC_INF)
+          ins_before(dxe, "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
+                     "  INF " + REG_INF, REG_INF)
 
           fdf = "Platforms/Huawei/dby_w09Pkg/dby_w09.fdf"
           ins_after(fdf, "  INF UniXNUPkg/Application/UniXNU/UniXNU.inf",
@@ -84,7 +88,7 @@ jobs:
           echo "=== dsc ==="
           sed -n '/^\[Components\]/,/^\[/p' Platforms/Huawei/dby_w09Pkg/dby_w09.dsc | grep -E "Dby|AcpiTables" | head
           echo "=== DXE.inc ==="
-          grep -n "DbyMiscClear" Platforms/Huawei/dby_w09Pkg/Include/DXE.inc
+          grep -n "DbyMiscClear\|DbyBootReg" Platforms/Huawei/dby_w09Pkg/Include/DXE.inc
           echo "=== fdf ==="
           grep -n "DbyBootSelector\|UniXNU/UniXNU" Platforms/Huawei/dby_w09Pkg/dby_w09.fdf
 
@@ -99,6 +103,7 @@ jobs:
           echo "=== FVMAIN 关键 GUID ==="
           echo "DbyMiscClearDxe  (C4F1D7A9):"; grep -ic "C4F1D7A9" Build/dby_w09Pkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt || true
           echo "DbyBootSelector  (5E8A31C7):"; grep -ic "5E8A31C7" Build/dby_w09Pkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt || true
+          echo "DbyBootRegDxe    (948086F2):"; grep -ic "948086F2" Build/dby_w09Pkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt || true
           echo
           echo "=== FV 内 FFS 总数 ==="
           grep -cE "^0x[0-9A-Fa-f]+ " Build/dby_w09Pkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt || true
