@@ -1,0 +1,37 @@
+## @file
+#  DbyMiscClearDxe —— 清除 misc 分区里的 Android bootloader message，
+#  使 UEFI 启动一次后重启能正常回到 HarmonyOS。
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DbyMiscClearDxe
+  FILE_GUID                      = C4F1D7A9-3B62-4E85-9D17-6A8E2C5B4F03
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = DbyMiscClearDxeEntry
+
+[Sources]
+  DbyMiscClearDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  BaseLib
+  DebugLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiPartitionInfoProtocolGuid
+
+[Depex]
+  TRUE
