@@ -1,0 +1,49 @@
+name: Build dby_w09 UEFI
+
+on:
+  workflow_dispatch:
+
+env:
+  CI_BUILD: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Show device config
+        run: |
+          echo "--- dby_w09.toml ---"
+          head -40 Resources/Configs/dby_w09.toml || true
+          echo "--- package ---"
+          ls -la Platforms/Huawei/dby_w09Pkg || true
+          echo "--- ACPI ---"
+          ls -la Silicium-ACPI/Platforms/Huawei/dby_w09 || true
+
+      - name: Setup environment
+        run: bash ./setup_env.sh -p apt
+
+      - name: Build dby_w09 UEFI
+        run: python3 ./build_uefi.py -d dby_w09 -r DEBUG -c
+
+      - name: List artefacts
+        if: always()
+        run: ls -la Mu-* 2>/dev/null || echo "no Mu-* produced"
+
+      - name: Upload UEFI images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dby-w09-uefi
+          path: |
+            Mu-*
+            Build/dby_w09Pkg/*.log
+            Build/dby_w09Pkg/*.txt
+          compression-level: 9
+          if-no-files-found: warn
