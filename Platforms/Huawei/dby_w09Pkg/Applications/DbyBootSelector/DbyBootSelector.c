@@ -45,6 +45,8 @@
 #include <Guid/FileSystemInfo.h>    /* EFI_FILE_SYSTEM_INFO / SIZE_OF_EFI_FILE_SYSTEM_INFO */
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/SimpleTextOut.h>
+#include <Protocol/DevicePathToText.h>
+#include <Protocol/BlockIo.h>
 
 /* ---------------- 硬上限 ---------------- */
 #define MAX_ITEMS        24
@@ -394,6 +396,90 @@ DbyW09DiagFs (
   Root->Close (Root);
 }
 
+//
+// 诊断：列出所有「磁盘级」BlockIo 设备（跳过分区级），带 DevicePath 文本和容量。
+//
+// 这是判断 SD 卡问题的关键一层：
+//   有 BlockIo 但没有对应的 SimpleFileSystem  → 卡枚举出来了，缺 PartitionDxe/Fat
+//   压根没有 SD 相关 BlockIo                  → SdccDxe 这一层就没工作
+//
+STATIC
+VOID
+DbyW09DiagBlockIo (
+  VOID
+  )
+{
+  EFI_STATUS                        Status;
+  EFI_HANDLE                       *Handles;
+  UINTN                             Count;
+  UINTN                             Index;
+  UINTN                             Shown;
+  EFI_BLOCK_IO_PROTOCOL            *Bio;
+  EFI_DEVICE_PATH_TO_TEXT_PROTOCOL *D2T;
+  CHAR16                           *Text;
+  CHAR16                            Line[300];
+  UINT64                            Bytes;
+
+  Handles = NULL;
+  Count   = 0;
+  Status  = gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &Count, &Handles);
+  if (EFI_ERROR (Status) || (Handles == NULL)) {
+    DbyDiagAppend (L"  [blk] no BlockIo handles\r\n");
+    return;
+  }
+
+  UnicodeSPrint (Line, sizeof (Line), L"  [blk] BlockIo handles = %d\r\n", (UINT32)Count);
+  DbyDiagAppend (Line);
+
+  D2T = NULL;
+  gBS->LocateProtocol (&gEfiDevicePathToTextProtocolGuid, NULL, (VOID **)&D2T);
+
+  Shown = 0;
+  for (Index = 0; (Index < Count) && (Shown < 8); Index++) {
+    Bio = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) {
+      continue;
+    }
+
+    if ((Bio->Media == NULL) || (!Bio->Media->MediaPresent)) {
+      continue;
+    }
+
+    /* 只列整盘，跳过分区 */
+    if (Bio->Media->LogicalPartition) {
+      continue;
+    }
+
+    Bytes = (Bio->Media->LastBlock + 1) * Bio->Media->BlockSize;
+    Text  = NULL;
+    if (D2T != NULL) {
+      Text = D2T->ConvertDevicePathToText (DevicePathFromHandle (Handles[Index]), FALSE, FALSE);
+    }
+
+    UnicodeSPrint (
+      Line,
+      sizeof (Line),
+      L"  [blk%d] %dMB  %s\r\n",
+      (UINT32)Shown,
+      (UINT32)(Bytes / (1024ULL * 1024ULL)),
+      (Text != NULL) ? Text : L"(no path)"
+      );
+    DbyDiagAppend (Line);
+
+    if (Text != NULL) {
+      FreePool (Text);
+    }
+
+    Shown++;
+  }
+
+  if (Shown == 0) {
+    DbyDiagAppend (L"        (no disk-level BlockIo present)\r\n");
+  }
+
+  FreePool (Handles);
+}
+
 STATIC
 VOID
 CollectBootItems (
@@ -412,6 +498,9 @@ CollectBootItems (
   mFsOpenCount   = 0;
   mDiagLen       = 0;
   mDiagText[0]   = L'\0';
+
+  /* 先列块设备 —— 这一层决定 SD 卡到底枚举出来没有 */
+  DbyW09DiagBlockIo ();
   Handles        = NULL;
   Count          = 0;
 
