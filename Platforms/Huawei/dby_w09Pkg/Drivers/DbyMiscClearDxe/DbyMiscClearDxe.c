@@ -33,6 +33,12 @@
 
 /* Android bootloader_message：command[32] 位于偏移 0；整个结构 2048 字节 */
 #define MISC_CLEAR_SIZE  2048U
+
+/*
+ * 真正的 Android misc 分区只有 1MB~2MB。用 16MB 作为硬上限：
+ * 即使 GPT 里存在另一个同名但体积很大的分区，也一律不碰。
+ */
+#define MISC_MAX_SIZE    (16ULL * 1024ULL * 1024ULL)
 #define MISC_CMD_OFFSET  0U
 
 /* 可能出现在 misc 里的已知启动指令（前缀匹配） */
@@ -71,6 +77,7 @@ ClearMiscOnThisHandle (
   EFI_STATUS  Status;
   UINT8       *Buffer;
   UINTN       ReadSize;
+  UINT64      PartitionBytes;
   BOOLEAN     HasKnown;
 
   if (BlockIo->Media == NULL) {
@@ -79,6 +86,28 @@ ClearMiscOnThisHandle (
 
   if (BlockIo->Media->ReadOnly || !BlockIo->Media->MediaPresent) {
     return EFI_ACCESS_DENIED;
+  }
+
+  /*
+   * 体积门槛：真正的 misc 分区只有 1MB~2MB。
+   * 名字叫 misc 却明显超出这个量级的，不可能是我们要找的那个，
+   * 直接放弃 —— 不读、更不写。
+   */
+  PartitionBytes = (BlockIo->Media->LastBlock + 1) * BlockIo->Media->BlockSize;
+  if (PartitionBytes > MISC_MAX_SIZE) {
+    DEBUG ((
+      DEBUG_WARN,
+      "DbyMiscClear: partition named 'misc' is far larger than a real misc, skipped\n"
+      ));
+    return EFI_UNSUPPORTED;
+  }
+
+  if (PartitionBytes < MISC_CLEAR_SIZE) {
+    DEBUG ((
+      DEBUG_WARN,
+      "DbyMiscClear: partition named 'misc' is too small, skipped\n"
+      ));
+    return EFI_UNSUPPORTED;
   }
 
   ReadSize = (UINTN)BlockIo->Media->BlockSize;
