@@ -1,0 +1,42 @@
+## @file
+#  DbyBootSelector —— 独立的 UEFI 启动选择器（扫描外部存储上的 *.efi 并提供菜单）。
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DbyBootSelector
+  FILE_GUID                      = 5E8A31C7-9B04-4D62-8F1A-3C7E92B5D608
+  MODULE_TYPE                    = UEFI_APPLICATION
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = DbyBootSelectorMain
+
+[Sources]
+  DbyBootSelector.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiApplicationEntryPoint
+  UefiBootServicesTableLib
+  UefiLib
+  BaseLib
+  BaseMemoryLib
+  MemoryAllocationLib
+  DevicePathLib
+  PrintLib
+  DebugLib
+
+[Protocols]
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiFileInfoGuid
+  gEfiFirmwareVolume2ProtocolGuid
+  gEfiLoadedImageProtocolGuid
+  gEfiSimpleTextInProtocolGuid
+  gEfiSimpleTextOutProtocolGuid
+
+[Guids]
+  gEfiFileInfoGuid
