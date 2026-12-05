@@ -66,7 +66,10 @@ typedef struct {
 } DBY_BOOT_ITEM;
 
 STATIC DBY_BOOT_ITEM  mItems[MAX_ITEMS];
-STATIC UINTN          mItemCount = 0;
+STATIC UINTN          mItemCount     = 0;
+/* 诊断用：本次共扫到多少个 SimpleFileSystem handle / 多少个能 OpenVolume */
+STATIC UINTN          mFsHandleCount = 0;
+STATIC UINTN          mFsOpenCount   = 0;
 
 /* 菜单项：mItems[0..mItemCount-1] 是扫到的 EFI；后面是固定项 */
 STATIC CONST CHAR16  *mFixedUniXNU = L"Boot UniXNU (iOS / macOS)";
@@ -263,9 +266,11 @@ CollectBootItems (
   EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs;
   EFI_FILE_PROTOCOL               *Root;
 
-  mItemCount = 0;
-  Handles    = NULL;
-  Count      = 0;
+  mItemCount     = 0;
+  mFsHandleCount = 0;
+  mFsOpenCount   = 0;
+  Handles        = NULL;
+  Count          = 0;
 
   Status = gBS->LocateHandleBuffer (
                   ByProtocol,
@@ -277,6 +282,8 @@ CollectBootItems (
   if (EFI_ERROR (Status) || (Handles == NULL)) {
     return;
   }
+
+  mFsHandleCount = Count;
 
   for (Index = 0; (Index < Count) && (mItemCount < MAX_ITEMS); Index++) {
     Fs   = NULL;
@@ -296,6 +303,7 @@ CollectBootItems (
       continue;         /* 这个分区打不开 —— 跳过，不影响其它 */
     }
 
+    mFsOpenCount++;
     ScanDirectory (Handles[Index], Root, L"", 0);
     Root->Close (Root);
   }
@@ -353,6 +361,21 @@ DrawMenu (
                  L"\r\n  Volume+ / Volume-  : move\r\n"
                  L"  Power              : confirm\r\n"
                  );
+  //
+  // 诊断行：即使一个 *.efi 都没扫到，也能看出系统里到底有没有文件系统
+  //   FS handles = 3, opened = 2   → 有分区但没 efi 文件
+  //   FS handles = 1, opened = 1   → 只有内部 UFS，TF 卡/U 盘没挂上
+  //
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [diag] FS handles = %d, opened = %d, boot files = %d\r\n",
+    (UINT32)mFsHandleCount,
+    (UINT32)mFsOpenCount,
+    (UINT32)mItemCount
+    );
+  gST->ConOut->OutputString (gST->ConOut, Line);
+
   UnicodeSPrint (Line, sizeof (Line), L"  (auto-exit in %d s if idle)\r\n", (UINT32)KEY_TIMEOUT_SEC);
   gST->ConOut->OutputString (gST->ConOut, Line);
 }
