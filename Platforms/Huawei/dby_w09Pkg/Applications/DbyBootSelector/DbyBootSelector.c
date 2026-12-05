@@ -265,6 +265,38 @@ ScanDirectory (
 //
 #define DIAG_MAX_SHOW  10
 
+//
+// 诊断文本缓冲。
+// 关键：CollectBootItems 在 DrawMenu 之前跑，而 DrawMenu 一上来就 ClearScreen，
+// 直接 OutputString 打出来的东西会被擦掉（踩过一次）。所以这里先攒着，
+// 等 DrawMenu 画完菜单再一次性吐到屏幕上。
+//
+#define DIAG_TEXT_MAX  3072
+STATIC CHAR16  mDiagText[DIAG_TEXT_MAX];
+STATIC UINTN   mDiagLen = 0;
+
+STATIC
+VOID
+DbyDiagAppend (
+  IN CONST CHAR16  *Text
+  )
+{
+  UINTN  Len;
+
+  if ((Text == NULL) || (mDiagLen >= DIAG_TEXT_MAX - 1)) {
+    return;
+  }
+
+  Len = StrLen (Text);
+  if (mDiagLen + Len >= DIAG_TEXT_MAX) {
+    Len = DIAG_TEXT_MAX - 1 - mDiagLen;
+  }
+
+  CopyMem (mDiagText + mDiagLen, Text, Len * sizeof (CHAR16));
+  mDiagLen           += Len;
+  mDiagText[mDiagLen] = L'\0';
+}
+
 STATIC
 VOID
 DbyW09DiagFs (
@@ -286,7 +318,7 @@ DbyW09DiagFs (
   Status = Fs->OpenVolume (Fs, &Root);
   if (EFI_ERROR (Status) || (Root == NULL)) {
     UnicodeSPrint (Line, sizeof (Line), L"  [fs%d] OpenVolume FAILED (%r)\r\n", (UINT32)Index, Status);
-    gST->ConOut->OutputString (gST->ConOut, Line);
+    DbyDiagAppend (Line);
     return;
   }
 
@@ -307,10 +339,10 @@ DbyW09DiagFs (
         (UINT32)(SysInfo->VolumeSize / (1024ULL * 1024ULL)),
         (UINT32)(SysInfo->FreeSpace  / (1024ULL * 1024ULL))
         );
-      gST->ConOut->OutputString (gST->ConOut, Line);
+      DbyDiagAppend (Line);
     } else {
       UnicodeSPrint (Line, sizeof (Line), L"  [fs%d] GetInfo(FsInfo) FAILED (%r)\r\n", (UINT32)Index, Status);
-      gST->ConOut->OutputString (gST->ConOut, Line);
+      DbyDiagAppend (Line);
     }
 
     FreePool (Buf);
@@ -331,7 +363,7 @@ DbyW09DiagFs (
     if (EFI_ERROR (Status) || (BufSize == 0)) {
       if (EFI_ERROR (Status)) {
         UnicodeSPrint (Line, sizeof (Line), L"        Read FAILED (%r)\r\n", Status);
-        gST->ConOut->OutputString (gST->ConOut, Line);
+        DbyDiagAppend (Line);
       }
 
       break;
@@ -350,12 +382,12 @@ DbyW09DiagFs (
       UnicodeSPrint (Line, sizeof (Line), L"        %8d  %s\r\n", (UINT32)Info->FileSize, Info->FileName);
     }
 
-    gST->ConOut->OutputString (gST->ConOut, Line);
+    DbyDiagAppend (Line);
     Shown++;
   }
 
   if ((Shown == 0) && !EFI_ERROR (Status)) {
-    gST->ConOut->OutputString (gST->ConOut, L"        (root dir is EMPTY)\r\n");
+    DbyDiagAppend (L"        (root dir is EMPTY)\r\n");
   }
 
   FreePool (Buf);
@@ -378,6 +410,8 @@ CollectBootItems (
   mItemCount     = 0;
   mFsHandleCount = 0;
   mFsOpenCount   = 0;
+  mDiagLen       = 0;
+  mDiagText[0]   = L'\0';
   Handles        = NULL;
   Count          = 0;
 
@@ -499,6 +533,11 @@ DrawMenu (
 
   UnicodeSPrint (Line, sizeof (Line), L"  (auto-exit in %d s if idle)\r\n", (UINT32)KEY_TIMEOUT_SEC);
   gST->ConOut->OutputString (gST->ConOut, Line);
+
+  /* 各文件系统的卷标 / 容量 / 根目录清单（缓冲内容，在 ClearScreen 之后才打） */
+  if (mDiagLen > 0) {
+    gST->ConOut->OutputString (gST->ConOut, mDiagText);
+  }
 }
 
 /**
