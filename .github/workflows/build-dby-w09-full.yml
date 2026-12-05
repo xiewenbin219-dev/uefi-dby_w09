@@ -1,4 +1,4 @@
-name: Build dby_w09 UEFI (bootmenu+shell)
+name: Build dby_w09 UEFI (bootmenu)
 
 on:
   workflow_dispatch:
@@ -38,14 +38,13 @@ jobs:
           fi
           echo "--- dec ok ---"
 
-      - name: Wire DbyMiscClearDxe, DbyBootSelector, Shell
+      - name: Wire DbyMiscClearDxe, DbyBootSelector
         run: |
           python3 - <<'PYEOF'
           import sys
 
           MISC_INF   = "dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf"
           APP_INF    = "dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf"
-          SHELL_INF  = "ShellPkg/Application/Shell/Shell.inf"
 
           def ins_after(path, anchor, line, marker):
               s = open(path, encoding="utf-8").read()
@@ -73,50 +72,21 @@ jobs:
           dsc = "Platforms/Huawei/dby_w09Pkg/dby_w09.dsc"
           ins_after(dsc, "  dby_w09/AcpiTables.inf", "  " + MISC_INF, MISC_INF)
           ins_after(dsc, "  " + MISC_INF,          "  " + APP_INF,  APP_INF)
-          ins_after(dsc, "  " + APP_INF,           "  " + SHELL_INF, SHELL_INF)
 
           dxe = "Platforms/Huawei/dby_w09Pkg/Include/DXE.inc"
           ins_before(dxe, "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
                      "  INF " + MISC_INF, MISC_INF)
 
-          # ---- dsc [LibraryClasses]: Shell.inf 的依赖库 ----
-          SHELL_LIBS = [
-              ("ShellCommandLib",  "ShellPkg/Library/UefiShellCommandLib/UefiShellCommandLib.inf"),
-              ("ShellLib",         "ShellPkg/Library/UefiShellLib/UefiShellLib.inf"),
-              ("FileHandleLib",    "MdePkg/Library/UefiFileHandleLib/UefiFileHandleLib.inf"),
-              ("OrderedCollectionLib",
-               "MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/BaseOrderedCollectionRedBlackTreeLib.inf"),
-              ("SortLib",          "MdeModulePkg/Library/UefiSortLib/UefiSortLib.inf"),
-              ("HandleParsingLib", "ShellPkg/Library/UefiHandleParsingLib/UefiHandleParsingLib.inf"),
-          ]
-          s = open(dsc, encoding="utf-8").read()
-          lib_anchor = "  MemoryMapLib|dby_w09Pkg/Library/MemoryMapLib/MemoryMapLib.inf"
-          if lib_anchor not in s:
-              sys.exit("LibraryClasses anchor not found in dsc")
-          block = ""
-          for cls, inf in SHELL_LIBS:
-              if (cls + "|") not in s:
-                  block += f"  {cls}|{inf}\n"
-          if block:
-              i = s.find(lib_anchor)
-              e = s.find("\n", i) + 1
-              s = s[:e] + block + s[e:]
-              open(dsc, "w", encoding="utf-8").write(s)
-              print("dsc LibraryClasses: added " + str(block.count(chr(10))) + " shell libs")
-          else:
-              print("dsc LibraryClasses: shell libs already present")
-
           fdf = "Platforms/Huawei/dby_w09Pkg/dby_w09.fdf"
           ins_after(fdf, "  INF UniXNUPkg/Application/UniXNU/UniXNU.inf",
                     "  INF " + APP_INF, APP_INF)
-          ins_after(fdf, "  INF " + APP_INF, "  INF " + SHELL_INF, SHELL_INF)
           PYEOF
           echo "=== dsc ==="
-          sed -n '/^\[Components\]/,/^\[/p' Platforms/Huawei/dby_w09Pkg/dby_w09.dsc | grep -E "Dby|Shell\.inf|AcpiTables" | head
+          sed -n '/^\[Components\]/,/^\[/p' Platforms/Huawei/dby_w09Pkg/dby_w09.dsc | grep -E "Dby|AcpiTables" | head
           echo "=== DXE.inc ==="
           grep -n "DbyMiscClear" Platforms/Huawei/dby_w09Pkg/Include/DXE.inc
           echo "=== fdf ==="
-          grep -n "DbyBootSelector\|Shell\.inf\|UniXNU/UniXNU" Platforms/Huawei/dby_w09Pkg/dby_w09.fdf
+          grep -n "DbyBootSelector\|UniXNU/UniXNU" Platforms/Huawei/dby_w09Pkg/dby_w09.fdf
 
       - name: Setup environment
         run: bash ./setup_env.sh -p apt
@@ -132,7 +102,7 @@ jobs:
           echo
           echo "=== FV 内 FFS 总数 ==="
           grep -cE "^0x[0-9A-Fa-f]+ " Build/dby_w09Pkg/DEBUG_CLANGPDB/FV/FVMAIN.Fv.txt || true
-          echo "（此前无 Shell 时为 107）"
+          echo "（加入 DbyBootSelector 后应略多于 107）"
           echo
           echo "=== 产物 ==="
           ls -la Mu-* 2>/dev/null || echo "no Mu-* produced"
