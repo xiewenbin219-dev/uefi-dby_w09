@@ -1,0 +1,41 @@
+## @file
+#  DbySdccDxe —— 把 SDCC2 注册成非发现型 SDHCI 设备
+#
+#  必须与下面三个 EDK2 模块一起编进固件，否则注册了没人接：
+#    MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+#    MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
+#    MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DbySdccDxe
+  FILE_GUID                      = DC8DD289-5896-485A-997B-CF7C95AF696E
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = DbySdccDxeEntryPoint
+
+[Sources]
+  DbySdccDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiDriverEntryPoint
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  DebugLib
+  BaseLib
+  IoLib
+  PrintLib
+  NonDiscoverableDeviceRegistrationLib
+
+[Guids]
+  gEfiGlobalVariableGuid
+
+[Depex]
+  TRUE
