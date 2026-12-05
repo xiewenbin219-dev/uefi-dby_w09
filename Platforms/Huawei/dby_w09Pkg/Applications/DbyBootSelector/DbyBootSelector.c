@@ -42,6 +42,7 @@
 #include <Protocol/FirmwareVolume2.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
+#include <Guid/FileSystemInfo.h>    /* EFI_FILE_SYSTEM_INFO / SIZE_OF_EFI_FILE_SYSTEM_INFO */
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/SimpleTextOut.h>
 
