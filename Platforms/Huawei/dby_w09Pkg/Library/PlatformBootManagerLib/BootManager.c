@@ -67,6 +67,15 @@
 #include "BootManager.h"
 
 //
+// 前置声明：定义在文件后部，但 PlatformBootManagerBeforeConsole() 里就要调用
+//
+STATIC
+VOID
+DbyW09RegisterBootSelectorOption (
+  VOID
+  );
+
+//
 // Global Variables
 //
 STATIC UINTN XPos = 0;
@@ -89,6 +98,9 @@ PlatformBootManagerBeforeConsole ()
 
   // Register Boot Options
   MsBootOptionsLibRegisterDefaultBootOptions ();
+
+  // DbyBootSelector 排到启动菜单最前面（必须在 MsBootOptions 之后，否则被它挤下去）
+  DbyW09RegisterBootSelectorOption ();
 
   // Register Console Variables
   EfiBootManagerUpdateConsoleVariable (ConIn,  (EFI_DEVICE_PATH_PROTOCOL *)&KeypadDevicePath,  NULL);
@@ -618,6 +630,68 @@ DbyW09ReadFvFile (
 //  返回 EFI_NOT_FOUND 表示 FV 里没编进这个 App —— 调用方应回退到 UniXNU。
 //  注意：App 内部有 60s 空闲超时和各自扫描硬上限，绝不会永久卡死。
 //
+//
+// 把 DbyBootSelector 登记成 BDS 启动项，并插到 BootOrder 最前面。
+//
+// 背景：MsBootOptionsLibRegisterDefaultBootOptions() 会注册 UniXNU / MassStorage /
+// FFU 等项，BootOrder 非空后 BDS 一启动就成功，PlatformBootManagerUnableToBoot()
+// 永远不会被调用，挂在里面的 BootSelector 也就永远不出现。
+// 这里改用「注册成启动项」，Position = 0 让它成为菜单第一项、默认选中。
+//
+STATIC CONST CHAR16  mBootSelectorOptionDesc[] = L"Dby Boot Selector (scan U-disk / TF)";
+
+STATIC
+VOID
+DbyW09RegisterBootSelectorOption (
+  VOID
+  )
+{
+  EFI_STATUS                    Status;
+  VOID                         *FileBuffer;
+  UINTN                         FileSize;
+  EFI_DEVICE_PATH_PROTOCOL     *FilePath;
+  EFI_BOOT_MANAGER_LOAD_OPTION  NewOption;
+
+  FileBuffer = NULL;
+  FileSize   = 0;
+  FilePath   = NULL;
+
+  Status = DbyW09ReadFvFile (&mBootSelectorAppFileGuid, &FileBuffer, &FileSize, &FilePath);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "DBY_W09: register BootSelector: FV read failed (%r)\n", Status));
+    return;
+  }
+
+  //
+  // 只要 DevicePath，文件内容用不上了
+  //
+  FreePool (FileBuffer);
+
+  Status = EfiBootManagerInitializeLoadOption (
+             &NewOption,
+             0,
+             LoadOptionTypeBoot,
+             LOAD_OPTION_ACTIVE,
+             (CHAR16 *)(UINTN)mBootSelectorOptionDesc,
+             FilePath,
+             NULL,
+             0
+             );
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "DBY_W09: register BootSelector: InitializeLoadOption (%r)\n", Status));
+    FreePool (FilePath);
+    return;
+  }
+
+  //
+  // Position = 0 → 插到 BootOrder 首位
+  //
+  Status = EfiBootManagerAddLoadOptionVariable (&NewOption, 0);
+  DEBUG ((EFI_D_ERROR, "DBY_W09: register BootSelector at front -> %r\n", Status));
+
+  EfiBootManagerFreeLoadOption (&NewOption);
+}
+
 STATIC
 EFI_STATUS
 DbyW09StartBootSelector (
