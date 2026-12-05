@@ -1,0 +1,44 @@
+## @file
+#  DbyBootRegDxe —— 把 DbyBootSelector 登记成 BootOrder 第一项
+#
+#  照 UniXNUPkg/Driver/UniXNUDxe 的思路：独立 DXE_DRIVER，只用标准 UEFI 变量，
+#  不依赖 UefiBootManagerLib，也不挂 BDS 回调。
+#
+#  Copyright (c) 2026. All rights reserved.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION                    = 0x00010005
+  BASE_NAME                      = DbyBootRegDxe
+  FILE_GUID                      = 948086F2-DD24-4497-B3F7-6AE0B79A72DC
+  MODULE_TYPE                    = DXE_DRIVER
+  VERSION_STRING                 = 1.0
+  ENTRY_POINT                    = DbyBootRegDxeEntry
+
+[Sources]
+  DbyBootRegDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+
+[Protocols]
+  gEfiFirmwareVolume2ProtocolGuid
+  gEfiLoadedImageProtocolGuid
+
+[Guids]
+  gEfiGlobalVariableGuid
+
+[Depex]
+  TRUE
