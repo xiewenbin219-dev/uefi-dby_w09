@@ -413,6 +413,7 @@ DbyW09DiagBlockIo (
   EFI_HANDLE                       *Handles;
   UINTN                             Count;
   UINTN                             Index;
+  UINTN                             Removable;
   UINTN                             Shown;
   EFI_BLOCK_IO_PROTOCOL            *Bio;
   EFI_DEVICE_PATH_TO_TEXT_PROTOCOL *D2T;
@@ -428,25 +429,54 @@ DbyW09DiagBlockIo (
     return;
   }
 
-  UnicodeSPrint (Line, sizeof (Line), L"  [blk] BlockIo handles = %d\r\n", (UINT32)Count);
-  DbyDiagAppend (Line);
-
-  D2T = NULL;
-  gBS->LocateProtocol (&gEfiDevicePathToTextProtocolGuid, NULL, (VOID **)&D2T);
-
-  Shown = 0;
-  for (Index = 0; (Index < Count) && (Shown < 8); Index++) {
+  //
+  // 第一遍：数可移动介质。
+  // RemovableMedia 是关键判据 ——
+  //   UFS 整盘/分区 → FALSE
+  //   SD 卡 / U 盘   → TRUE
+  // 这个数字为 0 就说明 SD 卡压根没枚举出来，不用再数那 80 多个 UFS 分区。
+  //
+  Removable = 0;
+  for (Index = 0; Index < Count; Index++) {
     Bio = NULL;
     if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) {
       continue;
     }
 
-    if ((Bio->Media == NULL) || (!Bio->Media->MediaPresent)) {
+    if ((Bio->Media != NULL) && (Bio->Media->MediaPresent) && (Bio->Media->RemovableMedia)) {
+      Removable++;
+    }
+  }
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [blk] BlockIo handles = %d, removable = %d\r\n",
+    (UINT32)Count,
+    (UINT32)Removable
+    );
+  DbyDiagAppend (Line);
+
+  if (Removable == 0) {
+    DbyDiagAppend (L"        (no removable media at all -> SD controller enumerated nothing)\r\n");
+    FreePool (Handles);
+    return;
+  }
+
+  //
+  // 第二遍：只列可移动设备（含分区，带上 LogicalPartition 标记）。
+  //
+  D2T = NULL;
+  gBS->LocateProtocol (&gEfiDevicePathToTextProtocolGuid, NULL, (VOID **)&D2T);
+
+  Shown = 0;
+  for (Index = 0; (Index < Count) && (Shown < 16); Index++) {
+    Bio = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&Bio))) {
       continue;
     }
 
-    /* 只列整盘，跳过分区 */
-    if (Bio->Media->LogicalPartition) {
+    if ((Bio->Media == NULL) || (!Bio->Media->MediaPresent) || (!Bio->Media->RemovableMedia)) {
       continue;
     }
 
@@ -459,8 +489,9 @@ DbyW09DiagBlockIo (
     UnicodeSPrint (
       Line,
       sizeof (Line),
-      L"  [blk%d] %dMB  %s\r\n",
+      L"  [rmv%d]%s %dMB  %s\r\n",
       (UINT32)Shown,
+      Bio->Media->LogicalPartition ? L" P" : L"  ",
       (UINT32)(Bytes / (1024ULL * 1024ULL)),
       (Text != NULL) ? Text : L"(no path)"
       );
@@ -471,10 +502,6 @@ DbyW09DiagBlockIo (
     }
 
     Shown++;
-  }
-
-  if (Shown == 0) {
-    DbyDiagAppend (L"        (no disk-level BlockIo present)\r\n");
   }
 
   FreePool (Handles);
