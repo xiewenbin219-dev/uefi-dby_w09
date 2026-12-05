@@ -76,6 +76,14 @@ jobs:
           ins_after(dsc, "  " + MISC_INF,          "  " + APP_INF,  APP_INF)
           ins_after(dsc, "  " + APP_INF,           "  " + REG_INF,  REG_INF)
           ins_after(dsc, "  " + REG_INF,           "  " + SDCC_INF, SDCC_INF)
+          # 这三个也必须进 [Components]，否则报
+          #   error F001: Module ...SdMmcPciHcDxe.inf NOT found in DSC file
+          for _m in [
+              "  MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf",
+              "  MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf",
+              "  MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf",
+          ]:
+              ins_after(dsc, "  " + SDCC_INF, _m, _m)
 
           dxe = "Platforms/Huawei/dby_w09Pkg/Include/DXE.inc"
           ins_before(dxe, "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf",
