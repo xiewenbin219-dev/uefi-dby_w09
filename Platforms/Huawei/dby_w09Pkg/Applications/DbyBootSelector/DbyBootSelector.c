@@ -27,6 +27,7 @@
 
 #include <Guid/FileInfo.h>
 #include <Pi/PiFirmwareFile.h>
+#include <Pi/PiFirmwareVolume.h>   /* EFI_FV_FILE_ATTRIBUTES —— FirmwareVolume2.h 依赖它 */
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -171,7 +172,7 @@ ScanDirectory (
         continue;
       }
 
-      StrCopy (ChildPath, Prefix);
+      StrCpy (ChildPath, Prefix);
       StrCat  (ChildPath, L"\\");
       StrCat  (ChildPath, Info->FileName);
 
@@ -192,7 +193,7 @@ ScanDirectory (
       }
 
       mItems[mItemCount].FsHandle = FsHandle;
-      StrCopy (mItems[mItemCount].Path, Prefix);
+      StrCpy (mItems[mItemCount].Path, Prefix);
       StrCat  (mItems[mItemCount].Path, L"\\");
       StrCat  (mItems[mItemCount].Path, Info->FileName);
 
