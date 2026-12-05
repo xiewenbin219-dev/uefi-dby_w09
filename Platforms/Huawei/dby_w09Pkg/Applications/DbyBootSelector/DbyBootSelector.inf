@@ -36,6 +36,8 @@
   gEfiLoadedImageProtocolGuid
   gEfiSimpleTextInProtocolGuid
   gEfiSimpleTextOutProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiDevicePathToTextProtocolGuid
 
 #
 # gEfiFileInfoGuid 是 GUID，不是 Protocol —— 只能放在这里。
