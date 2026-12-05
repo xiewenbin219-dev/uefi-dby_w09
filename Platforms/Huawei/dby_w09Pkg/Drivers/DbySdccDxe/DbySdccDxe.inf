@@ -30,6 +30,7 @@
   UefiRuntimeServicesTableLib
   DebugLib
   BaseLib
+  BaseMemoryLib
   IoLib
   PrintLib
   NonDiscoverableDeviceRegistrationLib
