@@ -81,10 +81,18 @@ ClearMiscOnThisHandle (
     return EFI_ACCESS_DENIED;
   }
 
-  ReadSize = MISC_CLEAR_SIZE;
-  if (ReadSize > (UINTN)BlockIo->Media->BlockSize) {
-    ReadSize = (UINTN)BlockIo->Media->BlockSize;
+  ReadSize = (UINTN)BlockIo->Media->BlockSize;
+  if (ReadSize == 0) {
+    return EFI_NOT_READY;
   }
+
+  /*
+   * BlockIo 要求读写长度必须是 BlockSize 的整数倍。
+   * 取「至少能覆盖 bootloader_message 的最小整块数」：
+   *   BlockSize=4096 -> ReadSize=4096
+   *   BlockSize= 512 -> ReadSize=2048
+   */
+  ReadSize = ((MISC_CLEAR_SIZE + ReadSize - 1) / ReadSize) * ReadSize;
 
   Buffer = AllocateZeroPool (ReadSize);
   if (Buffer == NULL) {
