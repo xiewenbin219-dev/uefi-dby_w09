@@ -34,6 +34,7 @@
 #include <Guid/GlobalVariable.h>
 
 #include <Library/BaseLib.h>
+#include <Library/BaseMemoryLib.h>   /* CopyMem */
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/PrintLib.h>
@@ -54,6 +55,21 @@
 #ifndef DBY_SDCC_SLOT_COUNT
 #define DBY_SDCC_SLOT_COUNT  1
 #endif
+
+/* ---------------- GCC（全局时钟控制器）—— 只读探针 ---------------- */
+//
+// GCC 在 0x00100000，属于常开区域，读它绝对安全，不会 NOC。
+// 用它能判断 SDCC2 的时钟到底开没开 —— 这决定了后面能不能碰 0x08804000：
+//   时钟关着时访问 SDCC 会 NOC 超时 → SError → 可能把 UEFI 挂死。
+//
+#define GCC_SDCC2_BCR          0x00114000    /* block reset，bit0 */
+#define GCC_SDCC2_CBCR_CORE    0x00114004    /* core 时钟使能，bit0=EN bit31=CLK_OFF */
+#define GCC_SDCC2_CBCR_IFACE   0x00114008    /* iface 时钟使能 */
+#define GCC_SDCC2_RCG_CMD      0x0011400C    /* bit0 = UPDATE */
+#define GCC_SDCC2_RCG_CFG      0x00114010    /* [7:0]div [10:8]src [13:12]mode */
+
+#define CBCR_CLK_EN            BIT0
+#define CBCR_CLK_OFF           BIT31
 
 /* ---------------- SDHCI 标准寄存器（我们要读的只有这几个） ---------------- */
 #define SDHCI_DMA_ADDRESS      0x00
@@ -85,9 +101,15 @@
 
 STATIC CONST CHAR16  *mSdhciTypeName = L"SDHCI(SDCC)";
 
-/**
-  把一行结果追加进变量（多次调用会覆盖上一行，我们只在 Initialize 里调一次）。
-**/
+//
+// 诊断累积缓冲。
+// 入口点和 Initialize 回调各要写一行，单行覆盖会丢掉前面的信息，
+// 所以这里攒起来、每条之间用 \r\n 分隔，最后一次写进变量。
+//
+#define DIAG_BUF_CHARS  1024
+STATIC CHAR16  mDiagBuf[DIAG_BUF_CHARS];
+STATIC UINTN   mDiagLen = 0;
+
 STATIC
 VOID
 DbySdccSetDiag (
@@ -95,19 +117,34 @@ DbySdccSetDiag (
   )
 {
   EFI_STATUS  Status;
+  UINTN       Len;
 
   if (Text == NULL) {
     return;
   }
 
+  Len = StrLen (Text);
+  if (mDiagLen + Len + 3 >= DIAG_BUF_CHARS) {
+    Len = DIAG_BUF_CHARS - 4 - mDiagLen;
+  }
+
+  if (mDiagLen > 0) {
+    mDiagBuf[mDiagLen++] = L'\r';
+    mDiagBuf[mDiagLen++] = L'\n';
+  }
+
+  CopyMem (&mDiagBuf[mDiagLen], Text, Len * sizeof (CHAR16));
+  mDiagLen             += Len;
+  mDiagBuf[mDiagLen]    = L'\0';
+
   Status = gRT->SetVariable (
                   DIAG_VAR_NAME,
                   &gEfiGlobalVariableGuid,
                   EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-                  StrSize (Text),
-                  (VOID *)(UINTN)Text
+                  StrSize (mDiagBuf),
+                  mDiagBuf
                   );
-  DEBUG ((DEBUG_INFO, "DbySdccDxe: diag var -> %r : %s\n", Status, Text));
+  DEBUG ((DEBUG_INFO, "DbySdccDxe: diag(%d chars) -> %r\n", (UINT32)mDiagLen, Status));
 }
 
 /**
@@ -206,10 +243,48 @@ DbySdccDxeEntryPoint (
   UINTN       Index;
   UINTN       Base;
   UINTN       Size;
-  CHAR16      Msg[160];
+  CHAR16      Msg[240];
+  UINT32      Bcr;
+  UINT32      CoreCbcr;
+  UINT32      IfaceCbcr;
+  UINT32      RcgCfg;
+  BOOLEAN     ClockOn;
 
   Base = (UINTN)DBY_SDCC_BASE;
   Size = (UINTN)DBY_SDCC_SIZE;
+
+  //
+  // ★ 先读 GCC，判断 SDCC2 时钟状态。
+  //   这一步必须在碰 SDCC 寄存器之前做 —— 时钟关着时访问 SDCC 会 NOC 超时。
+  //
+  Bcr       = MmioRead32 (GCC_SDCC2_BCR);
+  CoreCbcr  = MmioRead32 (GCC_SDCC2_CBCR_CORE);
+  IfaceCbcr = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
+  RcgCfg    = MmioRead32 (GCC_SDCC2_RCG_CFG);
+
+  ClockOn = (BOOLEAN)(((IfaceCbcr & CBCR_CLK_EN) != 0) && ((IfaceCbcr & CBCR_CLK_OFF) == 0));
+
+  UnicodeSPrint (
+    Msg,
+    sizeof (Msg),
+    L"gcc: bcr=0x%08x core=0x%08x iface=0x%08x rcg=0x%08x clock=%s",
+    Bcr,
+    CoreCbcr,
+    IfaceCbcr,
+    RcgCfg,
+    ClockOn ? L"ON" : L"OFF"
+    );
+  DbySdccSetDiag (Msg);
+
+  if (!ClockOn) {
+    //
+    // 时钟没开 —— 不去注册设备。
+    // 注册了 SdMmcPciHcDxe 会去读 SDCC 寄存器，那会 NOC 挂死。
+    // 这个结果本身就是有用信息：说明 ABL 没给 SDCC2 留时钟，要自己开。
+    //
+    DbySdccSetDiag (L"DbySdccDxe: SDCC2 clock is OFF -> skip registration (would NOC)");
+    return EFI_NOT_READY;
+  }
 
   if (Size == 0) {
     DbySdccSetDiag (L"DbySdccDxe: DBY_SDCC_SIZE is zero");
