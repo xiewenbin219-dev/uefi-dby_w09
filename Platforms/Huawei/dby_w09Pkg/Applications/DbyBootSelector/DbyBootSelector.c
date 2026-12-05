@@ -253,6 +253,114 @@ ScanDirectory (
   FreePool (Buf);
 }
 
+//
+// 诊断：打印单个文件系统的卷标、容量、以及根目录前若干条目。
+//
+// 目的：把「扫不到 efi」拆成可区分的几种情况 ——
+//   卷标/容量出来但根目录空   → Fat 绑上了但目录读不出（分区格式或驱动问题）
+//   卷标为乱码/GetInfo 失败   → SimpleFileSystem 是假的，底下没有真实 FS
+//   根目录有条目但没有 efi     → 卡是好的，问题在递归或文件命名
+//   压根没有这个 fs           → SdccDxe 没枚举出卡
+//
+#define DIAG_MAX_SHOW  10
+
+STATIC
+VOID
+DbyW09DiagFs (
+  IN UINTN                            Index,
+  IN EFI_SIMPLE_FILE_SYSTEM_PROTOCOL  *Fs
+  )
+{
+  EFI_STATUS             Status;
+  EFI_FILE_PROTOCOL     *Root;
+  VOID                  *Buf;
+  UINTN                  BufSize;
+  EFI_FILE_SYSTEM_INFO  *SysInfo;
+  EFI_FILE_INFO         *Info;
+  CHAR16                 Line[200];
+  UINTN                  Count;
+  UINTN                  Shown;
+
+  Root = NULL;
+  Status = Fs->OpenVolume (Fs, &Root);
+  if (EFI_ERROR (Status) || (Root == NULL)) {
+    UnicodeSPrint (Line, sizeof (Line), L"  [fs%d] OpenVolume FAILED (%r)\r\n", (UINT32)Index, Status);
+    gST->ConOut->OutputString (gST->ConOut, Line);
+    return;
+  }
+
+  /* ---- 卷标 + 容量 ---- */
+  Buf = NULL;
+  BufSize = SIZE_OF_EFI_FILE_SYSTEM_INFO + 512;
+  Buf = AllocatePool (BufSize);
+  if (Buf != NULL) {
+    Status = Root->GetInfo (Root, &gEfiFileSystemInfoGuid, &BufSize, Buf);
+    if (!EFI_ERROR (Status)) {
+      SysInfo = (EFI_FILE_SYSTEM_INFO *)Buf;
+      UnicodeSPrint (
+        Line,
+        sizeof (Line),
+        L"  [fs%d] vol=\"%s\" total=%dMB free=%dMB\r\n",
+        (UINT32)Index,
+        SysInfo->VolumeLabel,
+        (UINT32)(SysInfo->VolumeSize / (1024ULL * 1024ULL)),
+        (UINT32)(SysInfo->FreeSpace  / (1024ULL * 1024ULL))
+        );
+      gST->ConOut->OutputString (gST->ConOut, Line);
+    } else {
+      UnicodeSPrint (Line, sizeof (Line), L"  [fs%d] GetInfo(FsInfo) FAILED (%r)\r\n", (UINT32)Index, Status);
+      gST->ConOut->OutputString (gST->ConOut, Line);
+    }
+
+    FreePool (Buf);
+  }
+
+  /* ---- 根目录前 DIAG_MAX_SHOW 个条目 ---- */
+  Buf = AllocatePool (DIR_BUF_SIZE);
+  if (Buf == NULL) {
+    Root->Close (Root);
+    return;
+  }
+
+  Count = 0;
+  Shown = 0;
+  while ((Count < MAX_DIR_ENTRIES) && (Shown < DIAG_MAX_SHOW)) {
+    BufSize = DIR_BUF_SIZE;
+    Status  = Root->Read (Root, &BufSize, Buf);
+    if (EFI_ERROR (Status) || (BufSize == 0)) {
+      if (EFI_ERROR (Status)) {
+        UnicodeSPrint (Line, sizeof (Line), L"        Read FAILED (%r)\r\n", Status);
+        gST->ConOut->OutputString (gST->ConOut, Line);
+      }
+
+      break;
+    }
+
+    Info = (EFI_FILE_INFO *)Buf;
+    Count++;
+
+    if (IsDotEntry (Info->FileName)) {
+      continue;
+    }
+
+    if ((Info->Attribute & EFI_FILE_DIRECTORY) != 0) {
+      UnicodeSPrint (Line, sizeof (Line), L"        <DIR> %s\r\n", Info->FileName);
+    } else {
+      UnicodeSPrint (Line, sizeof (Line), L"        %8d  %s\r\n", (UINT32)Info->FileSize, Info->FileName);
+    }
+
+    gST->ConOut->OutputString (gST->ConOut, Line);
+    Shown++;
+  }
+
+  if ((Shown == 0) && !EFI_ERROR (Status)) {
+    gST->ConOut->OutputString (gST->ConOut, L"        (root dir is EMPTY)\r\n");
+  }
+
+  FreePool (Buf);
+  Root->Close (Root);
+}
+
 STATIC
 VOID
 CollectBootItems (
@@ -304,6 +412,18 @@ CollectBootItems (
     }
 
     mFsOpenCount++;
+    Root->Close (Root);
+
+    /* 先打诊断（自己开/关一次 Root，不影响后面的扫描） */
+    DbyW09DiagFs (Index, Fs);
+
+    /* 再重新开一次做正常扫描 */
+    Root = NULL;
+    Status = Fs->OpenVolume (Fs, &Root);
+    if (EFI_ERROR (Status) || (Root == NULL)) {
+      continue;
+    }
+
     ScanDirectory (Handles[Index], Root, L"", 0);
     Root->Close (Root);
   }
