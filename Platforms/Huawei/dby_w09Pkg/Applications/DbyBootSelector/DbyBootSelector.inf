@@ -43,3 +43,7 @@
 #
 [Guids]
   gEfiFileInfoGuid
+  #
+  # 诊断用：读卷标 / 容量
+  #
+  gEfiFileSystemInfoGuid
