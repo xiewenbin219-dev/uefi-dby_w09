@@ -1,0 +1,114 @@
+name: Build dby_w09 UEFI (misc-clear)
+
+on:
+  workflow_dispatch:
+
+env:
+  CI_BUILD: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          fetch-depth: 1
+
+      - name: Fix missing package declaration (dby_w09.dec)
+        run: |
+          # upstream WQSQW/uefi-dby_w09 never committed dby_w09Pkg/dby_w09.dec.
+          # Mu_Basecore DebugMacroCheckBuildPlugin.do_pre_build() calls
+          # edk2.GetContainingPackage(ACTIVE_PLATFORM); with no .dec it returns
+          # None and Path(None) raises TypeError -> build dies in pre-build.
+          DEC=Platforms/Huawei/dby_w09Pkg/dby_w09.dec
+          if [ ! -f "$DEC" ]; then
+            printf '%s\n' \
+              '##' \
+              '#  DBY-W09 - Huawei MatePad 11 (SM8250 / kona)' \
+              '#  Minimal package declaration, added by CI because upstream lacks it.' \
+              '##' \
+              '[Defines]' \
+              '  DEC_SPECIFICATION = 0x00010005' \
+              '  PACKAGE_NAME      = dby_w09Pkg' \
+              '  PACKAGE_GUID      = B4E1C2A7-9F63-4D85-8A1E-7C3D5B2F9E46' \
+              '  PACKAGE_VERSION   = 0.1' \
+              '' \
+              '[Includes]' \
+              '  Include' \
+              > "$DEC"
+          fi
+          echo "--- dec ---"
+          cat "$DEC"
+
+      - name: Wire DbyMiscClearDxe into dsc and DXE.inc
+        run: |
+          python3 - <<'PYEOF'
+          import sys
+
+          INF_REL  = "dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf"
+
+          # ---- 1. dby_w09.dsc  [Components] ----
+          p = "Platforms/Huawei/dby_w09Pkg/dby_w09.dsc"
+          s = open(p, encoding="utf-8").read()
+          if INF_REL not in s:
+              anchor = "  dby_w09/AcpiTables.inf"
+              idx = s.find(anchor)
+              if idx < 0:
+                  sys.exit("anchor 'dby_w09/AcpiTables.inf' not found in dsc")
+              end = s.find("\n", idx) + 1
+              s = s[:end] + "  " + INF_REL + "\n" + s[end:]
+              open(p, "w", encoding="utf-8").write(s)
+              print("dsc   : inserted")
+          else:
+              print("dsc   : already present")
+
+          # ---- 2. Include/DXE.inc (before BdsDxe so we run early) ----
+          p = "Platforms/Huawei/dby_w09Pkg/Include/DXE.inc"
+          s = open(p, encoding="utf-8").read()
+          line = "  INF " + INF_REL
+          if INF_REL not in s:
+              anchor = "  INF MdeModulePkg/Universal/BdsDxe/BdsDxe.inf"
+              idx = s.find(anchor)
+              if idx < 0:
+                  sys.exit("anchor 'BdsDxe.inf' not found in DXE.inc")
+              s = s[:idx] + line + "\n" + s[idx:]
+              open(p, "w", encoding="utf-8").write(s)
+              print("DXE   : inserted")
+          else:
+              print("DXE   : already present")
+          PYEOF
+          echo "=== dsc Components 段 ==="
+          sed -n '/^\[Components\]/,/^\[/p' Platforms/Huawei/dby_w09Pkg/dby_w09.dsc | grep -E "\.inf" | head -12
+          echo "=== DXE.inc 附近 ==="
+          grep -n -B2 -A2 "DbyMiscClear" Platforms/Huawei/dby_w09Pkg/Include/DXE.inc
+
+      - name: Setup environment
+        run: bash ./setup_env.sh -p apt
+
+      - name: Build dby_w09 UEFI
+        run: python3 ./build_uefi.py -d dby_w09 -r DEBUG -c
+
+      - name: Verify driver landed in the image
+        run: |
+          echo "=== 编译产物里是否含 DbyMiscClearDxe ==="
+          find Build -iname "*DbyMiscClearDxe*" -type f | head -10
+          echo "--- 在最终 FV 里搜驱动名字符串 ---"
+          for f in Mu-dby_w09.img Mu-dby_w09.bin; do
+            [ -f "$f" ] && { echo "[$f]"; strings "$f" 2>/dev/null | grep -c "DbyMiscClear" || true; }
+          done
+          ls -la Mu-* 2>/dev/null || echo "no Mu-* produced"
+
+      - name: Upload UEFI images
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dby-w09-uefi-miscfix
+          path: |
+            Mu-*
+            Build/**/*.txt
+            Build/**/*.log
+          compression-level: 9
+          if-no-files-found: warn
