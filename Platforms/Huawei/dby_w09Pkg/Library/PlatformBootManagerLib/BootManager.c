@@ -423,6 +423,14 @@ STATIC CONST EFI_GUID  mUniXNUAppFileGuid = {
 STATIC CONST CHAR16  mUniXNULoadOptions[] = L"unixnu:firmware";
 
 //
+// DbyBootSelector Application 的 FILE_GUID
+//   （与 Platforms/Huawei/dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf 一致）
+//
+STATIC CONST EFI_GUID  mBootSelectorAppFileGuid = {
+  0x5E8A31C7, 0x9B04, 0x4D62, { 0x8F, 0x1A, 0x3C, 0x7E, 0x92, 0xB5, 0xD6, 0x08 }
+};
+
+//
 // 从 FV 里取出 UniXNU 的 **PE32 段**（成功时 *FileBuffer 是 GetSection 分配的缓冲，
 // 调用者 FreePool），同时拼出该文件的 Fv(vol)/FvFile(guid) 设备路径（同样由调用者 FreePool）。
 //
@@ -606,6 +614,74 @@ DbyW09ReadFvFile (
 }
 
 //
+// 直接起 DbyBootSelector.efi（扫描外部存储的启动选择器）。
+//  返回 EFI_NOT_FOUND 表示 FV 里没编进这个 App —— 调用方应回退到 UniXNU。
+//  注意：App 内部有 60s 空闲超时和各自扫描硬上限，绝不会永久卡死。
+//
+STATIC
+EFI_STATUS
+DbyW09StartBootSelector (
+  VOID
+  )
+{
+  EFI_STATUS                  Status;
+  EFI_DEVICE_PATH_PROTOCOL   *FilePath;
+  VOID                       *FileBuffer;
+  UINTN                       FileSize;
+  EFI_HANDLE                  ImageHandle;
+  UINTN                       ExitDataSize;
+  CHAR16                     *ExitData;
+
+  FilePath   = NULL;
+  FileBuffer = NULL;
+  FileSize   = 0;
+
+  Status = DbyW09ReadFvFile (&mBootSelectorAppFileGuid, &FileBuffer, &FileSize, &FilePath);
+  if (EFI_ERROR (Status)) {
+    DEBUG ((EFI_D_ERROR, "DBY_W09: DbyBootSelector.efi (5E8A31C7) not in any FV (%r)\n", Status));
+    return EFI_NOT_FOUND;
+  }
+
+  DEBUG ((
+    EFI_D_ERROR,
+    "DBY_W09: DbyBootSelector.efi buf=%p size=0x%x\n",
+    FileBuffer,
+    (UINT32)FileSize
+    ));
+
+  ImageHandle = NULL;
+  Status      = gBS->LoadImage (
+                       FALSE,
+                       gImageHandle,
+                       FilePath,
+                       FileBuffer,
+                       FileSize,
+                       &ImageHandle
+                       );
+  DEBUG ((EFI_D_ERROR, "DBY_W09: LoadImage(BootSelector) -> %r handle=%p\n", Status, ImageHandle));
+
+  FreePool (FilePath);
+  FreePool (FileBuffer);
+
+  if (EFI_ERROR (Status)) {
+    return Status;
+  }
+
+  ExitDataSize = 0;
+  ExitData     = NULL;
+  Status       = gBS->StartImage (ImageHandle, &ExitDataSize, &ExitData);
+
+  DEBUG ((
+    EFI_D_ERROR,
+    "DBY_W09: DbyBootSelector returned (%r)\n",
+    Status
+    ));
+
+  gBS->UnloadImage (ImageHandle);
+  return Status;
+}
+
+//
 // 直接起 UniXNU.efi；成功运行返回时 Status = EFI_ABORTED（Return to firmware）。
 // 返回 EFI_NOT_FOUND 表示 FV 里没有这个 App（没铺 UniXNUPkg 或没编进去）。
 //
@@ -713,6 +789,17 @@ DbyW09BootManagerMenu (
   EFI_STATUS                   Status;
   EFI_BOOT_MANAGER_LOAD_OPTION LoadOption;
   CHAR16                      *PathText;
+
+  //
+  // 优先起独立的启动选择器（扫外部存储 *.efi + 保留 UniXNU 入口 + Exit）。
+  // 跑完返回就重新进（PlatformBootManagerUnableToBoot 的循环会再调进来）。
+  //
+  Status = DbyW09StartBootSelector ();
+  if (Status != EFI_NOT_FOUND) {
+    return;
+  }
+
+  DEBUG ((EFI_D_ERROR, "DBY_W09: DbyBootSelector not in FV, fallback to UniXNU\n"));
 
   Status = DbyW09StartUniXNU ();
   if (Status != EFI_NOT_FOUND) {
