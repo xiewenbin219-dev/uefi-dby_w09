@@ -23,6 +23,7 @@
   MdePkg/MdePkg.dec
 
 [LibraryClasses]
+  UefiDriverEntryPoint
   BaseLib
   BaseMemoryLib
   DebugLib
