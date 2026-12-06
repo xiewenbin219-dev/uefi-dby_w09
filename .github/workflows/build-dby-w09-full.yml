@@ -93,12 +93,15 @@ jobs:
 
           # ---- SD 栈：自研 DbySdccDxe + 三个 EDK2 标准模块 ----
           # 反序插入（ins_before 是往 anchor 前插，后插的排更前），
-          # 最终 DXE dispatch 顺序 = NonDiscoverable → DbySdcc → SdMmc → SdDxe → DiskIo
+          # DbySdccDxe 必须最先插 => 最终落在最靠后（紧贴 DiskIoDxe），
+          # 这样它的 EntryPoint 跑到时，NonDiscoverable / SdMmc / SdDxe
+          # 三个的 DriverBinding 都已经注册好了，ConnectController 才找得到目标。
+          # 最终 DXE dispatch 顺序 = NonDisc → SdMmcPciHcDxe → SdDxe → DbySdccDxe → DiskIo
           for line in [
+              "  INF " + SDCC_INF,                                                                       # 最先插 → 最终最靠后（紧贴 DiskIoDxe）
               "  INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf",
               "  INF MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf",
-              "  INF " + SDCC_INF,
-              "  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf",
+              "  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf",  # 最后插 → 最终最靠前
           ]:
               ins_before(dxe, "  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf", line, line)
 
