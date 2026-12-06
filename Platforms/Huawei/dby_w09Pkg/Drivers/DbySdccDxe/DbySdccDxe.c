@@ -43,6 +43,8 @@
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/NonDiscoverableDeviceRegistrationLib.h>
 
+#include <Protocol/EdkiiSdMmcOverride.h>
+
 #ifndef DBY_SDCC_BASE
 #define DBY_SDCC_BASE        0x08804000ULL
 #endif
@@ -179,6 +181,58 @@ DbySdccSetDiag (
     BCR 会清掉整个块的所有 SDHCI 配置。先只开闸门，看 CAPABILITIES 能不能
     读出合理值，再决定频率要不要改。
 **/
+/* ---------------- SD/MMC override：关掉卡检测 ---------------- */
+
+STATIC EFI_HANDLE             mSdMmcOverrideHandle = NULL;
+STATIC EDKII_SD_MMC_OVERRIDE  mSdMmcOverride;
+
+/**
+  改写 CAPABILITIES 里的 SlotType。
+
+  为什么必须这么做：
+    这块板（DBY-W09 / SM8250 kona / SDCC2）的卡检测走 **GPIO 77**，这根线没有接到
+    SDHCI 控制器的卡检测输入上，所以 PRESENT_STATE 的 bit16 恒为 0。
+
+    Linux 那边的解法是 sdhci-msm 声明 SDHCI_QUIRK_BROKEN_CARD_DETECTION、
+    再用设备树的 cd-gpios 做软件轮询 —— 它从头到尾不看那个 bit。
+
+    UEFI 的 SdMmcPciHcDxe 没有 GPIO 卡检测这一层，它在 Initialize 里只看 bit16：
+        if (SlotType == RemovableSlot) { CardDetect(...); if (!MediaPresent) continue; }
+    于是这个 slot 永远被 continue 掉，一次命令都不会发。
+
+    把 SlotType 改成 EmbeddedSlot，那整块卡检测就不执行了，直接 InitHost 发命令，
+    卡到底在不在由 CMD0/CMD8 的应答决定。U-Boot 的 msm_sdhci 也是这么干的。
+
+  Capability 参数按 VOID* 接再转 UINT64*：上游可能把它定义成 64 位的位域结构
+  （SD_MMC_HC_SLOT_CAP）或裸 UINT64，两种布局下 bit30:31 的含义一致。
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+DbySdMmcOverrideCapability (
+  IN     EFI_HANDLE  Controller,
+  IN     UINT8       Slot,
+  IN OUT VOID        *Capability,
+  IN OUT UINT32      *BaseClkFreq
+  )
+{
+  UINT64  *Cap;
+
+  if (Capability == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Cap = (UINT64 *)Capability;
+
+  //
+  // SlotType 占 bit 30:31。0=Removable 1=Embedded 2=Shared。
+  // 只改这两位，其余能力位原样保留。
+  //
+  *Cap = (*Cap & ~(0x3ULL << 30)) | (1ULL << 30);
+
+  return EFI_SUCCESS;
+}
+
 /**
   打开 SDCC2 的 apps/ahb 时钟。
 
@@ -445,6 +499,29 @@ DbySdccDxeEntryPoint (
     DbySdccSetDiag (L"DbySdccDxe: DBY_SDCC_SIZE is zero");
     return EFI_INVALID_PARAMETER;
   }
+
+  //
+  // ★ 必须先装 override，再注册设备 —— 顺序不能反。
+  //   SdMmcPciHcDxe 是在 DriverBindingStart 里 LocateProtocol 这个协议的，
+  //   而那个 Start 正是被我们下面的 RegisterNonDiscoverableMmioDevice 触发的。
+  //   装晚了它拿到 NULL，卡检测照样会跑，slot 照样被跳过。
+  //
+  mSdMmcOverride.Capability  = DbySdMmcOverrideCapability;
+  mSdMmcOverride.NotifyPhase = NULL;
+
+  Status = gBS->InstallProtocolInterface (
+                  &mSdMmcOverrideHandle,
+                  &gEdkiiSdMmcOverrideProtocolGuid,
+                  EFI_NATIVE_INTERFACE,
+                  &mSdMmcOverride
+                  );
+  if (EFI_ERROR (Status)) {
+    UnicodeSPrint (Msg, sizeof (Msg), L"install SdMmcOverride FAILED %r", Status);
+    DbySdccSetDiag (Msg);
+    return Status;
+  }
+
+  DbySdccSetDiag (L"SdMmcOverride installed: SlotType Removable -> Embedded (card detect skipped)");
 
   UnicodeSPrint (
     Msg,
