@@ -620,7 +620,16 @@ DbySdccDxeEntryPoint (
   UnicodeSPrint (Msg, sizeof (Msg), L"ConnectController #2 -> %r  (expects SdMmcPciHcDxe to bind)", Status);
   DbySdccSetDiag (Msg);
 
-  UnicodeSPrint (Msg, sizeof (Msg), L"DbySdccDxe: registered + connected (waiting for SdMmcPciHcDxe)");
+  //
+  // 第三次：SdMmcPciHcDxe 起来之后才会产出 gEfiSdMmcPassThruProtocolGuid，
+  //   而 SdDxe 正是按那个协议绑定的 —— 它也只在被 connect 时才去看。
+  //   少这一次，PassThru 有了但永远产不出 BlockIo。
+  //
+  Status = gBS->ConnectController (Handle, NULL, NULL, TRUE);
+  UnicodeSPrint (Msg, sizeof (Msg), L"ConnectController #3 -> %r  (expects SdDxe to produce BlockIo)", Status);
+  DbySdccSetDiag (Msg);
+
+  UnicodeSPrint (Msg, sizeof (Msg), L"DbySdccDxe: registered + connected x3 (PciIo->PassThru->BlockIo)");
   DbySdccSetDiag (Msg);
 
   return EFI_SUCCESS;
