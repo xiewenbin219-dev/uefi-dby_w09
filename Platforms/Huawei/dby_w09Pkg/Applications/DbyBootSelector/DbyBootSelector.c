@@ -41,6 +41,7 @@
 #include <Library/UefiRuntimeServicesTableLib.h>   /* gRT —— 读 DbySdDiag 变量要用 */
 
 #include <Protocol/DevicePath.h>
+#include <Protocol/DriverBinding.h>            /* EFI_DRIVER_BINDING_PROTOCOL */
 #include <Protocol/FirmwareVolume2.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -950,8 +951,11 @@ DbyW09ClockProbe (
   // 数字太少说明有一批驱动压根没被 dispatch，那样 ConnectController 自然谁也找不到。
   //
   {
-    EFI_HANDLE  *DbHandles;
-    UINTN        DbCount;
+    EFI_HANDLE                    *DbHandles;
+    UINTN                          DbCount;
+    UINTN                          j;
+    EFI_DRIVER_BINDING_PROTOCOL   *Db;
+    EFI_STATUS                     St;
 
     DbHandles = NULL;
     DbCount   = 0;
@@ -963,6 +967,33 @@ DbyW09ClockProbe (
                        &DbHandles
                        );
     CKSAY (L"  [ck]   DriverBindings = %d (status %r)\r\n", (UINT32)DbCount, Status);
+
+    //
+    // 挨个问一遍：把每个 DriverBinding 的 Supported() 对我们的设备调一次，
+    // 只打印「不是 EFI_UNSUPPORTED」的那些 —— 也就是真正能认、或者
+    // 因为别的原因（ACCESS_DENIED / ALREADY_STARTED / 参数错）没认的。
+    // 全是 UNSUPPORTED 就说明确实没有任何 binding 愿意接，得回去查它有没有 dispatch。
+    //
+    for (j = 0; (DbHandles != NULL) && (j < DbCount) && (j < 64); j++) {
+      Db     = NULL;
+      St     = EFI_UNSUPPORTED;
+      Status = gBS->HandleProtocol (DbHandles[j], &gEfiDriverBindingProtocolGuid, (VOID **)&Db);
+      if (EFI_ERROR (Status) || (Db == NULL) || (Db->Supported == NULL)) {
+        continue;
+      }
+
+      if ((Devs == NULL) || (DevCount == 0)) {
+        break;
+      }
+
+      St = Db->Supported (Db, Devs[0], NULL);
+      if (St != EFI_UNSUPPORTED) {
+        CKSAY (L"  [ck]   binding#%d ver=%d Supported -> %r\r\n", (UINT32)j, (UINT32)Db->Version, St);
+      }
+    }
+
+    CKSAY (L"  [ck]   (only non-UNSUPPORTED bindings listed above)\r\n");
+
     if (DbHandles != NULL) {
       FreePool (DbHandles);
     }
