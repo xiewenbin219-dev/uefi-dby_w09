@@ -153,15 +153,6 @@ jobs:
           echo "=== fdf ==="
           grep -n "DbyBootSelector\|UniXNU/UniXNU" Platforms/Huawei/dby_w09Pkg/dby_w09.fdf
 
-      # runner 预装的 mesa-2604 / firefox 等 snap 包会在任何 apt 操作后触发
-      # install/configure/health-check hooks，实测白烧约 100s，与编译毫无关系。
-      - name: Disable snapd auto-refresh
-        run: |
-          sudo snap set system refresh.hold="$(date -d '+10 years' --iso-8601=seconds)" || true
-          sudo systemctl stop snapd.service snapd.socket || true
-          sudo systemctl mask snapd.service snapd.socket || true
-          echo "snapd 已停"
-
       - name: Restore apt package cache
         uses: actions/cache@v4
         with:
@@ -169,8 +160,20 @@ jobs:
           key: apt-${{ runner.os }}-v1
           restore-keys: apt-${{ runner.os }}-
 
+      # 不用 setup_env.sh：它在 CI_BUILD=true 时会跑 `sudo apt full-upgrade -y`，
+      # 那一步把整个 Ubuntu runner 升一遍（实测 45s，并连带触发约 100s 的
+      # mesa/firefox snap 刷新 hook），与编译毫无关系。
+      # 下面只做 apt update + 装缺的包，runner 上多数已预装，几乎瞬间完成。
+      # 包清单与 setup_env.sh 的 apt 分支逐项对齐。
       - name: Setup environment
-        run: bash ./setup_env.sh -p apt
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            pip git mono-devel build-essential lld uuid-dev nasm \
+            gcc-aarch64-linux-gnu python3 python3-git python3-pip gettext locales \
+            gnupg ca-certificates python3-venv git-core clang llvm curl
+          python3 -m pip install -r pip-requirements.txt --break-system-packages \
+            || python3 -m pip install -r pip-requirements.txt
 
       # key 故意不含 .c —— 改源码时缓存仍命中，由 EDK2 依时间戳只重编改动的模块。
       # 含 .dsc/.dec/.inf 是为了让「模块结构变化」这类会破坏增量状态的情况自动失效。
