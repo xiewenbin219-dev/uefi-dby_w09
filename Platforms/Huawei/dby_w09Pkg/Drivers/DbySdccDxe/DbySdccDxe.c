@@ -259,11 +259,22 @@ DbySdMmcOverrideCapability (
 STATIC
 EFI_STATUS
 DbySdccClockEnable (
-  VOID
+  OUT UINT8  *FailStep
   )
 {
   UINT32  Val;
   UINTN   Spin;
+
+  //
+  // 失败时把步号带出去，否则下游只看到 EFI_TIMEOUT，
+  // 不知道是 RCG 的 UPDATE 卡住、还是 iface/core 门没开。
+  //   1 = RCG UPDATE 超时
+  //   2 = iface(AHB) 闸门没开
+  //   3 = core(apps) 闸门没开
+  //
+  if (FailStep != NULL) {
+    *FailStep = 0;
+  }
 
   //
   // ① 先把源频率设成 50MHz：src=1(GPLL0_MAIN 600MHz)，hid_div=23 → /12。
@@ -288,6 +299,7 @@ DbySdccClockEnable (
   }
 
   if (Spin >= 2000) {
+    if (FailStep != NULL) { *FailStep = 1; }
     return EFI_TIMEOUT;
   }
 
@@ -306,6 +318,7 @@ DbySdccClockEnable (
   }
 
   if (Spin >= 2000) {
+    if (FailStep != NULL) { *FailStep = 2; }
     return EFI_TIMEOUT;
   }
 
@@ -321,6 +334,7 @@ DbySdccClockEnable (
   }
 
   if (Spin >= 2000) {
+    if (FailStep != NULL) { *FailStep = 3; }
     return EFI_TIMEOUT;
   }
 
@@ -434,6 +448,7 @@ DbySdccDxeEntryPoint (
   UINT32      IfaceCbcr;
   UINT32      RcgCfg;
   BOOLEAN     ClockOn;
+  UINT8       FailStep;
 
   Base = (UINTN)DBY_SDCC_BASE;
   Size = (UINTN)DBY_SDCC_SIZE;
@@ -465,9 +480,15 @@ DbySdccDxeEntryPoint (
     //
     // 时钟关着 —— 自己打开（App 层实测证明这四个寄存器在 DXE 早期就能写通）。
     //
-    Status = DbySdccClockEnable ();
+    Status = DbySdccClockEnable (&FailStep);
     if (EFI_ERROR (Status)) {
-      UnicodeSPrint (Msg, sizeof (Msg), L"clock-enable FAILED %r -> skip registration", Status);
+      UnicodeSPrint (
+        Msg,
+        sizeof (Msg),
+        L"clock-enable FAILED %r at step=%d (1=RCG UPDATE 2=iface 3=core)",
+        Status,
+        (UINT32)FailStep
+        );
       DbySdccSetDiag (Msg);
       return EFI_NOT_READY;
     }
