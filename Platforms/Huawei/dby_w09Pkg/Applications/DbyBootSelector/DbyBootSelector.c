@@ -661,6 +661,18 @@ TotalItemCount (
 
 #define DBY_RCG_CFG_50MHZ         0x00000117U
 
+//
+// TLMM（kona 分 west/south/north 三个窗口，GPIO77 和 SDC2 都在 north 0x0F900000）
+//   GPIO 77  = north + 0x4D * 0x1000 = 0x0F94D000，ctl 在 +0x00、输入电平在 +0x04
+//   SDC2 引脚组（clk/cmd/data 四根）= 0x0F9B7000
+// 为什么必须量它：Linux 的 sdhci-msm 给这个控制器打了 BROKEN_CARD_DETECTION quirk
+// —— 内建卡检测是坏的，卡检测只能靠 GPIO 77 这根线。UEFI 里没人读设备树的
+// cd-gpios，于是 PRESENT_STATE bit16 永远不会有反应，表现为 card=0。
+//
+#define DBY_TLMM_GPIO77_CTL       0x0F94D000U
+#define DBY_TLMM_GPIO77_IO        0x0F94D004U
+#define DBY_TLMM_SDC2_CTL         0x0F9B7000U
+
 #define CK_SPIN_MAX               400
 
 STATIC
@@ -679,6 +691,9 @@ DbyW09ClockProbe (
   UINT32  Caps;
   UINT32  Ver;
   UINT32  Present;
+  UINT32  CardDetCtl;
+  UINT32  CardDetIo;
+  UINT32  SdPinCtl;
   UINTN   Spin;
 
   #define CKSAY(...)                                       \
@@ -795,6 +810,17 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck]   version=0x%04x\r\n", Ver & 0xFFFF);
   Present = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE));
   CKSAY (L"  [ck]   present=0x%08x card=%d\r\n", Present, (UINT32)((Present >> 16) & 1));
+
+  //
+  // ⑦ 卡检测通道：只读，不写任何一位（先量现状，免得把引脚配错）。
+  //
+  CKSAY (L"  [ck] 7.read TLMM (card-detect path)\r\n");
+  CardDetCtl = MmioRead32 ((UINTN)DBY_TLMM_GPIO77_CTL);
+  CKSAY (L"  [ck]   gpio77 ctl=0x%08x\r\n", CardDetCtl);
+  CardDetIo = MmioRead32 ((UINTN)DBY_TLMM_GPIO77_IO);
+  CKSAY (L"  [ck]   gpio77 io =0x%08x level=%d\r\n", CardDetIo, (UINT32)(CardDetIo & 1));
+  SdPinCtl = MmioRead32 ((UINTN)DBY_TLMM_SDC2_CTL);
+  CKSAY (L"  [ck]   sdc2 pin ctl=0x%08x\r\n", SdPinCtl);
 
   CKSAY (L"  [ck] --- done ---\r\n");
 
