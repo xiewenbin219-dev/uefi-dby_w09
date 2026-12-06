@@ -894,8 +894,8 @@ DbyW09ClockProbe (
     }
   }
 
-  Prot   = NULL;
-  Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Prot);
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
   CKSAY (L"  [ck]   PassThru after connect: %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
 
   CKSAY (L"  [ck] --- done ---\r\n");
