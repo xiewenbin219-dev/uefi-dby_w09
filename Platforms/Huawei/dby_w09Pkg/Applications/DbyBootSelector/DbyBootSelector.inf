@@ -33,6 +33,8 @@
   IoLib
 
 [Protocols]
+  gEfiDevicePathProtocolGuid
+  gEfiPciIoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
   gEfiFirmwareVolume2ProtocolGuid
   gEfiLoadedImageProtocolGuid
