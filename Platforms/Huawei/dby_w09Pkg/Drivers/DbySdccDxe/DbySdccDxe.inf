@@ -40,3 +40,6 @@
 
 [Depex]
   TRUE
+
+[Protocols]
+  gEdkiiSdMmcOverrideProtocolGuid
