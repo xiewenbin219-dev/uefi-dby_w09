@@ -179,88 +179,6 @@ DbySdccSetDiag (
     BCR 会清掉整个块的所有 SDHCI 配置。先只开闸门，看 CAPABILITIES 能不能
     读出合理值，再决定频率要不要改。
 **/
-STATIC
-EFI_STATUS
-DbySdccClockEnable (
-  OUT UINT32  *OutRcg
-  )
-{
-  UINT32  Val;
-  UINTN   Spin;
-
-  if (OutRcg != NULL) {
-    *OutRcg = 0;
-  }
-
-  //
-  // ① 先把源频率设好：RCG 50 MHz。
-  //    读-改-写只动 [13:0]（div + src + mode），保留高位的保留字段。
-  //
-  Val = MmioRead32 (GCC_SDCC2_RCG_CFG);
-  Val = (Val & ~0x3FFFu) | (UINT32)SDCC2_RCG_CFG_50MHZ;
-  MmioWrite32 (GCC_SDCC2_RCG_CFG, Val);
-
-  //
-  // ② 触发 UPDATE，等它自己清零（表示新配置已生效）。
-  //
-  Val = MmioRead32 (GCC_SDCC2_RCG_CMD);
-  MmioWrite32 (GCC_SDCC2_RCG_CMD, Val | BIT0);
-
-  for (Spin = 0; Spin < 2000; Spin++) {
-    if ((MmioRead32 (GCC_SDCC2_RCG_CMD) & BIT0) == 0) {
-      break;
-    }
-    gBS->Stall (50);
-  }
-  if (Spin >= 2000) {
-    return EFI_TIMEOUT;       /* UPDATE 卡住 = 时钟源有问题 */
-  }
-
-  //
-  // ③ iface（AHB）闸门：0x14008 bit0。
-  //    只置使能位，不碰 bit31（那是只读静止状态）。
-  //
-  Val = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
-  if ((Val & CBCR_CLK_EN) == 0) {
-    MmioWrite32 (GCC_SDCC2_CBCR_IFACE, Val | CBCR_CLK_EN);
-  }
-
-  for (Spin = 0; Spin < 2000; Spin++) {
-    Val = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
-    if (((Val & CBCR_CLK_EN) != 0) && ((Val & CBCR_CLK_OFF) == 0)) {
-      break;
-    }
-    gBS->Stall (50);
-  }
-  if (Spin >= 2000) {
-    return EFI_TIMEOUT;
-  }
-
-  //
-  // ④ core（apps）闸门：0x14004 bit0。
-  //
-  Val = MmioRead32 (GCC_SDCC2_CBCR_CORE);
-  if ((Val & CBCR_CLK_EN) == 0) {
-    MmioWrite32 (GCC_SDCC2_CBCR_CORE, Val | CBCR_CLK_EN);
-  }
-
-  for (Spin = 0; Spin < 2000; Spin++) {
-    Val = MmioRead32 (GCC_SDCC2_CBCR_CORE);
-    if (((Val & CBCR_CLK_EN) != 0) && ((Val & CBCR_CLK_OFF) == 0)) {
-      break;
-    }
-    gBS->Stall (50);
-  }
-  if (Spin >= 2000) {
-    return EFI_TIMEOUT;
-  }
-
-  if (OutRcg != NULL) {
-    *OutRcg = MmioRead32 (GCC_SDCC2_RCG_CFG);
-  }
-  return EFI_SUCCESS;
-}
-
 /**
   在 PciIo 首次启用时调用。此时 MMIO 已映射，可以安全读寄存器。
 
@@ -363,8 +281,6 @@ DbySdccDxeEntryPoint (
   UINT32      IfaceCbcr;
   UINT32      RcgCfg;
   BOOLEAN     ClockOn;
-  UINT32      Gpll0;
-  UINT32      RcgAfter;
 
   Base = (UINTN)DBY_SDCC_BASE;
   Size = (UINTN)DBY_SDCC_SIZE;
@@ -394,52 +310,12 @@ DbySdccDxeEntryPoint (
 
   if (!ClockOn) {
     //
-    // 时钟关着 —— 自己打开（先不开就不许碰 SDCC，否则 NOC）。
+    // 时钟关着 —— 不注册设备（注册了 SdMmcPciHcDxe 会读 SDCC 寄存器，NOC）。
+    // 开时钟的操作挪到 DbyBootSelector（App 环境）里验证：那边映射完整、
+    // 屏幕输出是实时的，崩在哪一行能直接看到，比在 DXE 早期写变量可靠。
     //
-    //
-    // RCG 的父时钟是 GPLL0，只读探一下它开没开（不开则 50MHz 会变 0Hz）。
-    // 不主动去开 PLL —— PLL 配置涉及 VCO 参数，不属于「补个闸门」的范畴。
-    //
-    Gpll0 = MmioRead32 (GCC_GPLL0_ENABLE);
-
-    Status = DbySdccClockEnable (&RcgAfter);
-    if (EFI_ERROR (Status)) {
-      UnicodeSPrint (
-        Msg,
-        sizeof (Msg),
-        L"clock-enable FAILED %r (iface/core 未起来，不注册设备)",
-        Status
-        );
-      DbySdccSetDiag (Msg);
-      return EFI_NOT_READY;
-    }
-
-    //
-    // 开完再读一遍，用真实值汇报（不要拿预期值骗自己）。
-    //
-    Bcr       = MmioRead32 (GCC_SDCC2_BCR);
-    CoreCbcr  = MmioRead32 (GCC_SDCC2_CBCR_CORE);
-    IfaceCbcr = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
-    RcgCfg    = MmioRead32 (GCC_SDCC2_RCG_CFG);
-
-    ClockOn = (BOOLEAN)(((IfaceCbcr & CBCR_CLK_EN) != 0) && ((IfaceCbcr & CBCR_CLK_OFF) == 0));
-
-    UnicodeSPrint (
-      Msg,
-      sizeof (Msg),
-      L"clock-on: gpll0=0x%08x rcg=0x%08x core=0x%08x iface=0x%08x => %s",
-      Gpll0,
-      RcgAfter,
-      CoreCbcr,
-      IfaceCbcr,
-      ClockOn ? L"ON" : L"STILL-OFF"
-      );
-    DbySdccSetDiag (Msg);
-
-    if (!ClockOn) {
-      DbySdccSetDiag (L"iface 时钟置位后仍报 CLK_OFF -> 不注册（访问 SDCC 会 NOC）");
-      return EFI_NOT_READY;
-    }
+    DbySdccSetDiag (L"DbySdccDxe: SDCC2 clock OFF -> skip registration (clock duty moved to BootSelector)");
+    return EFI_NOT_READY;
   }
 
   if (Size == 0) {
