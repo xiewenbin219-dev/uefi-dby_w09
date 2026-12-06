@@ -50,6 +50,7 @@
 # 早一版误写进 [Protocols]，build 报 error 4000。
 #
   gEdkiiSdMmcOverrideProtocolGuid
+  gEfiComponentName2ProtocolGuid
   gEdkiiNonDiscoverableDeviceProtocolGuid
   gEfiSdMmcPassThruProtocolGuid
 
