@@ -32,6 +32,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/IoLib.h>          /* MmioRead32 / MmioWrite32 —— 时钟探针用 */
 #include <Library/DevicePathLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PrintLib.h>
@@ -627,6 +628,176 @@ TotalItemCount (
 
 STATIC
 VOID
+/* ================= SDCC2 时钟实时探针 ================= */
+//
+// 为什么放在 App 而不是 DXE 驱动里：
+//   DXE 早期的内存映射和权限不确定，驱动一旦 data abort 就再也留不下任何痕迹；
+//   这里是 App，跑在 BDS 之后，映射完整，而且 Out->OutputString 是实时生效的 ——
+//   崩在哪一步，屏幕就停在那一行，等于自己指认问题。
+//
+// 所有地址与位定义都对着主线 Linux 核过：
+//   drivers/clk/qcom/gcc-sm8250.c   SDCC2 时钟组在 GCC 偏移 0x114000；
+//                                   gcc_sdcc2_apps_clk.enable_reg = 0x14004；
+//                                   gcc_sdcc2_ahb_clk.enable_reg  = 0x14008；
+//                                   gcc_sdcc2_apps_clk_src.cmd_rcgr = 0x1400c；
+//                                   gpll0 在偏移 0x52018，bit0 = enable
+//   drivers/clk/qcom/clk-branch.c   CBCR: bit0=EN(可写), bit31=CLK_OFF(只读状态)
+//   drivers/clk/qcom/clk-rcg2.c     CFG_RCGR 的 div 是 half-divider：
+//                                     写 hid = pre_div*2-1，读 rate = 父*2/(hid+1)
+//                                     50MHz: src=1(GPLL0_MAIN 600M), hid=23 → /12
+//
+#define DBY_GCC_SDCC2_BCR         0x00114000U
+#define DBY_GCC_SDCC2_CBCR_CORE   0x00114004U
+#define DBY_GCC_SDCC2_CBCR_IFACE  0x00114008U
+#define DBY_GCC_SDCC2_RCG_CMD     0x0011400CU
+#define DBY_GCC_SDCC2_RCG_CFG     0x00114010U
+#define DBY_GCC_GPLL0_ENABLE      0x00152018U
+
+#define DBY_SDHCI_BASE            0x08804000U
+#define DBY_SDHCI_PRESENT_STATE   0x24
+#define DBY_SDHCI_CAPABILITIES    0x40
+#define DBY_SDHCI_VERSION         0xFE
+
+#define DBY_CBCR_EN               BIT0
+#define DBY_CBCR_OFF              BIT31
+
+#define DBY_RCG_CFG_50MHZ         0x00000117U
+
+#define CK_SPIN_MAX               400
+
+STATIC
+VOID
+DbyW09ClockProbe (
+  VOID
+  )
+{
+  CHAR16  Line[200];
+  UINT32  Bcr;
+  UINT32  Core;
+  UINT32  Iface;
+  UINT32  Rcg;
+  UINT32  RcgCmd;
+  UINT32  Gpll0;
+  UINT32  Caps;
+  UINT32  Ver;
+  UINT32  Present;
+  UINTN   Spin;
+
+  #define CKSAY(...)                                       \
+    do {                                                   \
+      UnicodeSPrint (Line, sizeof (Line), __VA_ARGS__);     \
+      gST->ConOut->OutputString (gST->ConOut, Line);        \
+    } while (FALSE)
+
+  CKSAY (L"\r\n  [ck] --- SDCC2 clock probe (live) ---\r\n");
+
+  //
+  // ① 只读 GCC。0x00100000 起是常开区域，读它不 NOC。
+  //
+  CKSAY (L"  [ck] 1.read gcc\r\n");
+  Bcr = MmioRead32 ((UINTN)DBY_GCC_SDCC2_BCR);
+  CKSAY (L"  [ck]   bcr  =0x%08x\r\n", Bcr);
+  Core = MmioRead32 ((UINTN)DBY_GCC_SDCC2_CBCR_CORE);
+  CKSAY (L"  [ck]   core =0x%08x\r\n", Core);
+  Iface = MmioRead32 ((UINTN)DBY_GCC_SDCC2_CBCR_IFACE);
+  CKSAY (L"  [ck]   iface=0x%08x\r\n", Iface);
+  Rcg = MmioRead32 ((UINTN)DBY_GCC_SDCC2_RCG_CFG);
+  CKSAY (L"  [ck]   rcg  =0x%08x\r\n", Rcg);
+  Gpll0 = MmioRead32 ((UINTN)DBY_GCC_GPLL0_ENABLE);
+  CKSAY (L"  [ck]   gpll0=0x%08x en=%d\r\n", Gpll0, (UINT32)(Gpll0 & 1));
+
+  if ((Gpll0 & 1) == 0) {
+    CKSAY (L"  [ck]   !! GPLL0 未使能 -> 50MHz 会变 0Hz，停在这里\r\n");
+    CKSAY (L"  [ck] --- aborted ---\r\n");
+    return;
+  }
+
+  //
+  // ② 设源频率 50MHz。只动 [13:0]（div+src+mode），保留高位保留字段。
+  //
+  CKSAY (L"  [ck] 2.set rcg = 0x117 (50MHz, GPLL0_MAIN/12)\r\n");
+  MmioWrite32 ((UINTN)DBY_GCC_SDCC2_RCG_CFG, (Rcg & ~0x3FFFU) | DBY_RCG_CFG_50MHZ);
+
+  CKSAY (L"  [ck] 3.trigger UPDATE\r\n");
+  RcgCmd = MmioRead32 ((UINTN)DBY_GCC_SDCC2_RCG_CMD);
+  MmioWrite32 ((UINTN)DBY_GCC_SDCC2_RCG_CMD, RcgCmd | BIT0);
+
+  for (Spin = 0; Spin < CK_SPIN_MAX; Spin++) {
+    if ((MmioRead32 ((UINTN)DBY_GCC_SDCC2_RCG_CMD) & BIT0) == 0) {
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  CKSAY (
+    L"  [ck]   update spin=%d %s\r\n",
+    (UINT32)Spin,
+    (Spin < CK_SPIN_MAX) ? L"OK" : L"TIMEOUT"
+    );
+
+  //
+  // ④ iface（AHB）闸门。
+  //
+  CKSAY (L"  [ck] 4.enable iface\r\n");
+  Iface = MmioRead32 ((UINTN)DBY_GCC_SDCC2_CBCR_IFACE);
+  MmioWrite32 ((UINTN)DBY_GCC_SDCC2_CBCR_IFACE, Iface | DBY_CBCR_EN);
+
+  for (Spin = 0; Spin < CK_SPIN_MAX; Spin++) {
+    Iface = MmioRead32 ((UINTN)DBY_GCC_SDCC2_CBCR_IFACE);
+    if (((Iface & DBY_CBCR_EN) != 0) && ((Iface & DBY_CBCR_OFF) == 0)) {
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  CKSAY (
+    L"  [ck]   iface=0x%08x spin=%d %s\r\n",
+    Iface,
+    (UINT32)Spin,
+    (Spin < CK_SPIN_MAX) ? L"OK" : L"STUCK"
+    );
+
+  //
+  // ⑤ core（apps）闸门。
+  //
+  CKSAY (L"  [ck] 5.enable core\r\n");
+  Core = MmioRead32 ((UINTN)DBY_GCC_SDCC2_CBCR_CORE);
+  MmioWrite32 ((UINTN)DBY_GCC_SDCC2_CBCR_CORE, Core | DBY_CBCR_EN);
+
+  for (Spin = 0; Spin < CK_SPIN_MAX; Spin++) {
+    Core = MmioRead32 ((UINTN)DBY_GCC_SDCC2_CBCR_CORE);
+    if (((Core & DBY_CBCR_EN) != 0) && ((Core & DBY_CBCR_OFF) == 0)) {
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  CKSAY (
+    L"  [ck]   core=0x%08x spin=%d %s\r\n",
+    Core,
+    (UINT32)Spin,
+    (Spin < CK_SPIN_MAX) ? L"OK" : L"STUCK"
+    );
+
+  //
+  // ⑥ 时钟通了才去碰 SDCC 寄存器 —— 顺序不能反，反了 NOC。
+  //
+  CKSAY (L"  [ck] 6.read SDHCI @0x08804000\r\n");
+  Caps = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CAPABILITIES));
+  CKSAY (L"  [ck]   caps   =0x%08x\r\n", Caps);
+  Ver = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_VERSION));
+  CKSAY (L"  [ck]   version=0x%04x\r\n", Ver & 0xFFFF);
+  Present = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE));
+  CKSAY (L"  [ck]   present=0x%08x card=%d\r\n", Present, (UINT32)((Present >> 16) & 1));
+
+  CKSAY (L"  [ck] --- done ---\r\n");
+
+  #undef CKSAY
+}
+
 DrawMenu (
   IN UINTN  Selected
   )
@@ -688,6 +859,12 @@ DrawMenu (
   if (mDiagLen > 0) {
     gST->ConOut->OutputString (gST->ConOut, mDiagText);
   }
+
+  //
+  // SDCC2 时钟探针放在最后：它会真的写 GCC 寄存器。
+  // 之所以不在驱动里做，见 DbyW09ClockProbe 上方的说明。
+  //
+  DbyW09ClockProbe ();
 }
 
 /**
