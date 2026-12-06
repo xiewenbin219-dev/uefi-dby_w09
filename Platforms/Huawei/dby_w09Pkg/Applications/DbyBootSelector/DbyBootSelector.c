@@ -49,6 +49,9 @@
 #include <Protocol/SimpleTextOut.h>
 #include <Protocol/DevicePathToText.h>
 #include <Protocol/BlockIo.h>
+#include <Protocol/SdMmcOverride.h>            /* gEdkiiSdMmcOverrideProtocolGuid */
+#include <Protocol/NonDiscoverableDevice.h>    /* gEdkiiNonDiscoverableDeviceProtocolGuid */
+#include <Protocol/SdMmcPassThru.h>            /* gEfiSdMmcPassThruProtocolGuid */
 #include <Guid/GlobalVariable.h>
 
 /* ---------------- 硬上限 ---------------- */
@@ -691,6 +694,8 @@ DbyW09ClockProbe (
   UINT32  Caps;
   UINT32  Ver;
   UINT32  Present;
+  VOID    *Proto;
+  EFI_STATUS  Status;
   UINT32  CardDetCtl;
   UINT32  CardDetIo;
   UINT32  SdPinCtl;
@@ -821,6 +826,26 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck]   gpio77 io =0x%08x level=%d\r\n", CardDetIo, (UINT32)(CardDetIo & 1));
   SdPinCtl = MmioRead32 ((UINTN)DBY_TLMM_SDC2_CTL);
   CKSAY (L"  [ck]   sdc2 pin ctl=0x%08x\r\n", SdPinCtl);
+
+  //
+  // ⑧ 协议探测：这三个协议能不能找到，直接决定卡到底是「没人注册」、
+  //    「注册了但没人绑定」、还是「绑定了但握手失败」。
+  //      SdMmcOverride  MISSING  -> DbySdccDxe 没走到装协议那步（先看它自己的诊断）
+  //      NonDiscoverable MISSING -> 设备没注册给 EDK2
+  //      SdMmcPassThru  PRESENT  -> SdMmcPciHcDxe 绑定成功，整条栈通了
+  //
+  CKSAY (L"  [ck] 8.probe protocols\r\n");
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEdkiiSdMmcOverrideProtocolGuid, NULL, &Proto);
+  CKSAY (L"  [ck]   SdMmcOverride    : %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &Proto);
+  CKSAY (L"  [ck]   NonDiscoverable  : %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
+  CKSAY (L"  [ck]   SdMmcPassThru     : %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
 
   CKSAY (L"  [ck] --- done ---\r\n");
 
