@@ -30,6 +30,7 @@
   DevicePathLib
   PrintLib
   DebugLib
+  IoLib
 
 [Protocols]
   gEfiSimpleFileSystemProtocolGuid
