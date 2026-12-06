@@ -11,11 +11,26 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     steps:
+      # 4 个 submodule 数百 MB，是整轮最耗时的一步（实测 131s/332s）。
+      # 先 restore 到工作目录，再让 git submodule update 发现 commit 已就位直接跳过。
+      - name: Restore submodule cache
+        id: subcache
+        uses: actions/cache@v4
+        with:
+          path: |
+            Mu_Basecore
+            Mu_Plus
+            Mu_OemSample
+            openssl
+          key: submods-v1-${{ hashFiles('.gitmodules') }}
+          restore-keys: submods-v1-
+
       - name: Checkout
         uses: actions/checkout@v4
         with:
           submodules: recursive
           fetch-depth: 1
+          clean: false          # 必须 false，否则 checkout 会把上面 restore 的 submodule 清掉
 
       - name: Fix missing package declaration (dby_w09.dec)
         run: |
@@ -138,8 +153,33 @@ jobs:
           echo "=== fdf ==="
           grep -n "DbyBootSelector\|UniXNU/UniXNU" Platforms/Huawei/dby_w09Pkg/dby_w09.fdf
 
+      # runner 预装的 mesa-2604 / firefox 等 snap 包会在任何 apt 操作后触发
+      # install/configure/health-check hooks，实测白烧约 100s，与编译毫无关系。
+      - name: Disable snapd auto-refresh
+        run: |
+          sudo snap set system refresh.hold="$(date -d '+10 years' --iso-8601=seconds)" || true
+          sudo systemctl stop snapd.service snapd.socket || true
+          sudo systemctl mask snapd.service snapd.socket || true
+          echo "snapd 已停"
+
+      - name: Restore apt package cache
+        uses: actions/cache@v4
+        with:
+          path: /var/cache/apt/archives
+          key: apt-${{ runner.os }}-v1
+          restore-keys: apt-${{ runner.os }}-
+
       - name: Setup environment
         run: bash ./setup_env.sh -p apt
+
+      # key 故意不含 .c —— 改源码时缓存仍命中，由 EDK2 依时间戳只重编改动的模块。
+      # 含 .dsc/.dec/.inf 是为了让「模块结构变化」这类会破坏增量状态的情况自动失效。
+      - name: Restore EDK2 build cache
+        uses: actions/cache@v4
+        with:
+          path: Build
+          key: edkbuild-v1-${{ hashFiles('**/*.dsc', '**/*.dec', '**/*.inf') }}
+          restore-keys: edkbuild-v1-
 
       - name: Build dby_w09 UEFI
         run: python3 ./build_uefi.py -d dby_w09 -r DEBUG -c
