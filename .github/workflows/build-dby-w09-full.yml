@@ -165,6 +165,13 @@ jobs:
       # mesa/firefox snap 刷新 hook），与编译毫无关系。
       # 下面只做 apt update + 装缺的包，runner 上多数已预装，几乎瞬间完成。
       # 包清单与 setup_env.sh 的 apt 分支逐项对齐。
+      # ★ 绝对不要缓存 Build/ 目录。
+      #   build_uefi.py 的 prepare_uefi_environment() 里有一句
+      #       if not update and os.path.isdir (BUILD_PATH): return True
+      #   —— Build 存在就直接跳过 `--setup --update`，stuart_update 不跑，
+      #   于是 Mu-Basetools / mu_nasm / onecrypto-bin 三个依赖永远拿不到，
+      #   编译在 "External Dependencies out of date" 处失败。
+      #   实际踩过：加了 Build 缓存那轮就是死在这里。
       - name: Setup environment
         run: |
           sudo apt-get update -qq
@@ -174,15 +181,6 @@ jobs:
             gnupg ca-certificates python3-venv git-core clang llvm curl
           python3 -m pip install -r pip-requirements.txt --break-system-packages \
             || python3 -m pip install -r pip-requirements.txt
-
-      # key 故意不含 .c —— 改源码时缓存仍命中，由 EDK2 依时间戳只重编改动的模块。
-      # 含 .dsc/.dec/.inf 是为了让「模块结构变化」这类会破坏增量状态的情况自动失效。
-      - name: Restore EDK2 build cache
-        uses: actions/cache@v4
-        with:
-          path: Build
-          key: edkbuild-v1-${{ hashFiles('**/*.dsc', '**/*.dec', '**/*.inf') }}
-          restore-keys: edkbuild-v1-
 
       - name: Build dby_w09 UEFI
         run: python3 ./build_uefi.py -d dby_w09 -r DEBUG -c
