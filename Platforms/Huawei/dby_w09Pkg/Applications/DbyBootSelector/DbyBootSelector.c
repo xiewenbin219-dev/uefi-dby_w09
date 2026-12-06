@@ -626,8 +626,6 @@ TotalItemCount (
   return mItemCount + 2;      /* + UniXNU + Exit */
 }
 
-STATIC
-VOID
 /* ================= SDCC2 时钟实时探针 ================= */
 //
 // 为什么放在 App 而不是 DXE 驱动里：
