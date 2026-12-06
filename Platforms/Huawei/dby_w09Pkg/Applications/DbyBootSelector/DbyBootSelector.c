@@ -672,7 +672,7 @@ TotalItemCount (
 #define DBY_GCC_SDCC2_CBCR_IFACE  0x00114008U
 #define DBY_GCC_SDCC2_RCG_CMD     0x0011400CU
 #define DBY_GCC_SDCC2_RCG_CFG     0x00114010U
-#define DBY_GCC_GPLL0_ENABLE      0x00152018U
+// #define DBY_GCC_GPLL0_ENABLE   0x00152018U   /* 禁用：DXE 早期未映射，读会 data abort */
 
 #define DBY_SDHCI_BASE            0x08804000U
 #define DBY_SDHCI_PRESENT_STATE   0x24
@@ -797,7 +797,6 @@ DbyW09ClockProbe (
   UINT32  Iface;
   UINT32  Rcg;
   UINT32  RcgCmd;
-  UINT32  Gpll0;
   UINT32  Caps;
   UINT32  Ver;
   UINT32  Present;
@@ -828,14 +827,21 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck]   iface=0x%08x\r\n", Iface);
   Rcg = MmioRead32 ((UINTN)DBY_GCC_SDCC2_RCG_CFG);
   CKSAY (L"  [ck]   rcg  =0x%08x\r\n", Rcg);
-  Gpll0 = MmioRead32 ((UINTN)DBY_GCC_GPLL0_ENABLE);
-  CKSAY (L"  [ck]   gpll0=0x%08x en=%d\r\n", Gpll0, (UINT32)(Gpll0 & 1));
-
-  if ((Gpll0 & 1) == 0) {
-    CKSAY (L"  [ck]   !! GPLL0 未使能 -> 50MHz 会变 0Hz，停在这里\r\n");
-    CKSAY (L"  [ck] --- aborted ---\r\n");
-    return;
-  }
+  //
+  // 不再读 GPLL0（0x00152018）。
+  //
+  // 两个理由，都是实测踩出来的：
+  //   ① 该地址在 DXE 早期未映射，读它会 data abort（sdcc5 那轮整个崩掉，
+  //      崩在第一次 SetVariable 之前，连诊断变量都没建成）。
+  //   ② 更糟的是它带 short-circuit：一旦读回 0（地址未映射时也读回 0，
+  //      与"GPLL0 真的没使能"无法区分），后面第 2~10 步的时钟初始化会被
+  //      整体跳过，屏幕上看就是 clock=off —— 而真实原因是这段 return，
+  //      不是时钟开不起来。
+  //
+  // 判据改为「RCG 的 UPDATE 位能否自行回落」：能回落就证明派发时钟在跑，
+  // 卡住超时同样是明确证据。DbySdccDxe 里的时钟函数用的就是这个判据。
+  //
+  CKSAY (L"  [ck]   (skip GPLL0 probe - unmapped in this phase, and it short-circuits)\r\n");
 
   //
   // ② 设源频率 50MHz。只动 [13:0]（div+src+mode），保留高位保留字段。
@@ -1120,6 +1126,7 @@ DbyW09ClockProbe (
       CHAR16                      *B2M;
       EFI_STATUS                   B2S;
       BOOLEAN                      B2Hit;
+      VOID                        *B2P;
 
       B2H = NULL;
       B2N = 0;
@@ -1155,11 +1162,60 @@ DbyW09ClockProbe (
           }
 
           if (B2Hit && (Devs != NULL) && (DevCount > 0)) {
+            //
+            // Start 之前先看这个 handle 上有没有 PciIo。
+            // Start() 里唯一还可能失败的语句就是
+            //   InstallProtocolInterface(&DeviceHandle, &gEfiPciIoProtocolGuid, ...)
+            // 它只在「该 handle 上已经有 PciIo」时返回 EFI_INVALID_PARAMETER。
+            // 所以绑前/绑后各查一次，就能确认 Start 到底有没有把协议装上。
+            // （这是诊断，不是修复代码。）
+            //
+            CKSAY (L"  [ck]     dev handle = %p\r\n", Devs[0]);
+
+            B2P = NULL;
+            B2S = gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+            CKSAY (L"  [ck]     PciIo before Start: %r\r\n", B2S);
+            if (!EFI_ERROR (B2S)) {
+              gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
+            }
+
             B2S = B2D->Supported (B2D, Devs[0], NULL);
             CKSAY (L"  [ck]     its Supported -> %r\r\n", B2S);
             if (!EFI_ERROR (B2S)) {
               B2S = B2D->Start (B2D, Devs[0], NULL);
               CKSAY (L"  [ck]     its Start     -> %r\r\n", B2S);
+
+              B2P = NULL;
+              B2S = gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+              CKSAY (L"  [ck]     PciIo after  Start: %r\r\n", B2S);
+              if (!EFI_ERROR (B2S)) {
+                gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
+              }
+
+              //
+              // PciIo 有了还不够 —— Device->Initialize 回调是在
+              // PciIo.Attributes(EFI_PCI_DEVICE_ENABLE) 时才触发，而且上游
+              // 把它的返回值直接丢弃、无条件置 Dev->Enabled=TRUE、返回 SUCCESS。
+              // 所以必须主动调一次 Attributes 触发它，再自己读寄存器确认时钟
+              // 是否真的开了（读到 0 就说明 Fp 校验会失败，只是没人报错）。
+              //
+              B2P = NULL;
+              if (!EFI_ERROR (gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL)) && (B2P != NULL)) {
+                UINT64  Attr = EFI_PCI_DEVICE_ENABLE;
+                EFI_STATUS AS;
+
+                AS = ((EFI_PCI_IO_PROTOCOL *)B2P)->Attributes ((EFI_PCI_IO_PROTOCOL *)B2P, EfiPciIoAttributeOperationEnable, Attr, NULL);
+                CKSAY (L"  [ck]     PciIo.Attributes -> %r\r\n", AS);
+                gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
+
+                {
+                  UINT32 Ce = 0, Ca = 0, Cv = 0;
+                  Ce = MmioRead32 ((UINTN)DBY_APP_SDCC_BASE + 0x40);
+                  Ca = MmioRead32 ((UINTN)DBY_APP_SDCC_BASE + 0xFC);
+                  Cv = (UINT32)MmioRead16 ((UINTN)DBY_APP_SDCC_BASE + 0xFE);
+                  CKSAY (L"  [ck]     after enable: caps=0x%08x ver=0x%04x raw40=0x%08x\r\n", Ce, Cv, Ca);
+                }
+              }
             } else {
               CKSAY (L"  [ck]     (Supported 失败，不调 Start)\r\n");
             }
@@ -1266,16 +1322,49 @@ DbyW09ClockProbe (
     CKSAY (L"  [ck]    override install -> %r\r\n", S2);
     mSdOvDone = (BOOLEAN)!EFI_ERROR (S2);
 
+    //
+    // ★ 先查有没有已经注册过的 NonDiscoverable SDHCI 设备。
+    //
+    // DbySdccDxe（DXE 阶段）已经用同一物理地址 0x08804000 注册过一次。
+    // 这里若再无脑注册一次，系统里就会出现两个 handle 指向同一个控制器：
+    //   · Devs[0] 到底是哪一个不确定，诊断会测到错误的那个
+    //   · NonDiscoverable 可能绑了其中一个，SdMmcPciHcDxe 看到两个 PciIo，
+    //     绑错或互相干扰 —— ConnectController 返回 NOT_FOUND 完全可能是这样来的
+    //
+    // 正确做法：有就复用，没有才自己注册。
+    //
     SdHandle = NULL;
-    S2 = RegisterNonDiscoverableMmioDevice (
-           NonDiscoverableDeviceTypeSdhci,
-           NonDiscoverableDeviceDmaTypeNonCoherent,
-           DbySdDeviceInitialize,
-           &SdHandle,
-           1,
-           DBY_APP_SDCC_BASE,
-           DBY_APP_SDCC_SIZE
-           );
+    S2       = EFI_NOT_FOUND;
+    {
+      EFI_HANDLE *ExHs;
+      UINTN       ExN;
+
+      ExHs = NULL;
+      ExN  = 0;
+      if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &ExN, &ExHs)) &&
+          (ExHs != NULL) && (ExN > 0))
+      {
+        SdHandle = ExHs[0];
+        CKSAY (L"  [ck]    reuse existing handle %p (%d found) - 不重复注册\r\n", SdHandle, (UINT32)ExN);
+        S2 = EFI_SUCCESS;
+        FreePool (ExHs);
+      } else {
+        if (ExHs != NULL) {
+          FreePool (ExHs);
+        }
+
+        CKSAY (L"  [ck]    no existing device, register a new one\r\n");
+        S2 = RegisterNonDiscoverableMmioDevice (
+               NonDiscoverableDeviceTypeSdhci,
+               NonDiscoverableDeviceDmaTypeNonCoherent,
+               DbySdDeviceInitialize,
+               &SdHandle,
+               1,
+               DBY_APP_SDCC_BASE,
+               DBY_APP_SDCC_SIZE
+               );
+      }
+    }
     CKSAY (L"  [ck]    register -> %r  handle=%p\r\n", S2, SdHandle);
     mSdReg = S2;
 
