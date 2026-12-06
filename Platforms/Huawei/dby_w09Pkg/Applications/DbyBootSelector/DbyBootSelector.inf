@@ -33,6 +33,7 @@
   IoLib
 
 [Protocols]
+  gEfiDriverBindingProtocolGuid
   gEfiDevicePathProtocolGuid
   gEfiPciIoProtocolGuid
   gEfiSimpleFileSystemProtocolGuid
