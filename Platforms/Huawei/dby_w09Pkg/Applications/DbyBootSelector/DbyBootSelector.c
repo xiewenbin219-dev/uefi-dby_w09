@@ -879,6 +879,11 @@ DbyW09ClockProbe (
     VOID                              *Prot;
     NON_DISCOVERABLE_DEVICE           *Dev;
     EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Desc;
+    EFI_HANDLE                        *DbHandles;
+    UINTN                              DbCount;
+    UINTN                              j;
+    EFI_DRIVER_BINDING_PROTOCOL       *Db;
+    EFI_STATUS                         St;
 
     Devs     = NULL;
     DevCount = 0;
@@ -941,22 +946,11 @@ DbyW09ClockProbe (
       }
     }
 
-    if (Devs != NULL) {
-      FreePool (Devs);
-    }
-  }
 
   //
   // DriverBinding 总数：每个已 dispatch 的驱动都会注册一个。
   // 数字太少说明有一批驱动压根没被 dispatch，那样 ConnectController 自然谁也找不到。
   //
-  {
-    EFI_HANDLE                    *DbHandles;
-    UINTN                          DbCount;
-    UINTN                          j;
-    EFI_DRIVER_BINDING_PROTOCOL   *Db;
-    EFI_STATUS                     St;
-
     DbHandles = NULL;
     DbCount   = 0;
     Status    = gBS->LocateHandleBuffer (
@@ -996,6 +990,13 @@ DbyW09ClockProbe (
 
     if (DbHandles != NULL) {
       FreePool (DbHandles);
+    }
+
+    //
+    // Devs 的缓冲在第一个块里分配，这里统一释放（上面 Supported() 探测还要用）。
+    //
+    if (Devs != NULL) {
+      FreePool (Devs);
     }
   }
 
