@@ -42,6 +42,9 @@
 
 #include <Protocol/DevicePath.h>
 #include <Protocol/DriverBinding.h>            /* EFI_DRIVER_BINDING_PROTOCOL */
+#include <Protocol/SdMmcOverride.h>             /* EDKII_SD_MMC_OVERRIDE */
+#include <Protocol/BlockIo.h>
+#include <Library/NonDiscoverableDeviceRegistrationLib.h>
 #include <Protocol/FirmwareVolume2.h>
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
@@ -695,6 +698,82 @@ TotalItemCount (
 
 #define CK_SPIN_MAX               400
 
+#ifndef DBY_APP_SDCC_BASE
+#define DBY_APP_SDCC_BASE        0x08804000ULL
+#endif
+#ifndef DBY_APP_SDCC_SIZE
+#define DBY_APP_SDCC_SIZE        0x00001000ULL
+#endif
+
+/**
+  把 CAPABILITIES 的 SlotType 从 Removable(0) 改成 Embedded(1)。
+
+  DBY-W09 的卡检测走 GPIO 77，那根线没接到 SDHCI 的卡检测输入上，所以
+  PRESENT_STATE bit16 恒为 0。SdMmcPciHcDxe 只有 SlotType==Removable 时才做
+  CardDetect 检查，改成 Embedded 就整块跳过，直接发 CMD0/CMD8 由应答定成败。
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+DbySdOverrideCapability (
+  IN     EFI_HANDLE  Controller,
+  IN     UINT8       Slot,
+  IN OUT VOID        *Capability,
+  IN OUT UINT32      *BaseClkFreq
+  )
+{
+  UINT64  *Cap;
+
+  if (Capability == NULL) {
+    return EFI_INVALID_PARAMETER;
+  }
+
+  Cap  = (UINT64 *)Capability;
+  *Cap = (*Cap & ~(0x3ULL << 30)) | (1ULL << 30);
+
+  return EFI_SUCCESS;
+}
+
+/**
+  设备被绑定时执行。此时 MMIO 已由 NonDiscoverablePciDeviceDxe 映射好，
+  读寄存器不会 data abort。
+
+  只做读校验，绝不在里写任何 SDHCI 寄存器 —— 写操作交给 SdMmcPciHcDxe，
+  它会先确认设备可用再动手。指纹不合格就返回错误让绑定失败。
+**/
+STATIC
+EFI_STATUS
+EFIAPI
+DbySdDeviceInitialize (
+  IN  NON_DISCOVERABLE_DEVICE  *This
+  )
+{
+  UINTN   Base;
+  UINT32  Caps;
+  UINT16  Ver;
+  UINT32  MaxCur;
+
+  Base = (UINTN)DBY_APP_SDCC_BASE;
+
+  Caps   = MmioRead32 (Base + 0x40);              /* SDHCI_CAPABILITIES */
+  Ver    = MmioRead16 (Base + 0xFE);              /* SDHCI_VERSION: 16 位，32 位读会 ASSERT */
+  MaxCur = MmioRead32 (Base + 0x48);              /* SDHCI_MAX_CURRENT */
+
+  if ((Caps == 0) || (Caps == 0xFFFFFFFF)) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (((Ver >> 8) < 0x02) || ((Ver >> 8) > 0x05)) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  if (MaxCur == 0xFFFFFFFF) {
+    return EFI_DEVICE_ERROR;
+  }
+
+  return EFI_SUCCESS;
+}
+
 STATIC
 VOID
 DbyW09ClockProbe (
@@ -1003,6 +1082,71 @@ DbyW09ClockProbe (
   Proto  = NULL;
   Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
   CKSAY (L"  [ck]   PassThru after connect: %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+
+  //
+  // ⑩ 真正把 SD 栈拉起来 —— 前面 ①-⑨ 全是只读探针，到这一步才写寄存器。
+  //
+  //   为什么放在 App 而不是 DXE 驱动里：
+  //     驱动里 ConnectController 实测三次都返回 EFI_NOT_FOUND，即使把
+  //     DbySdccDxe 调到 DXE.inc 最后一位也一样。App 跑在 BDS 之后，那时
+  //     NonDiscoverablePciDeviceDxe / SdMmcPciHcDxe / SdDxe 三个 UEFI_DRIVER
+  //     必然都已 dispatch、DriverBinding 都已注册，此时 connect 才找得到目标。
+  //
+  //   顺序不能反：override 必须在注册设备之前装。SdMmcPciHcDxe 是在自己的
+  //   DriverBindingStart 里 LocateProtocol 拿这个协议，而那个 Start 正是被
+  //   我们的 RegisterNonDiscoverableMmioDevice + ConnectController 触发的。
+  //
+  CKSAY (L"  [ck] 10.bring up SD stack\r\n");
+  {
+    EFI_HANDLE           SdHandle;
+    EFI_STATUS           S2;
+    VOID                *P2;
+    STATIC EDKII_SD_MMC_OVERRIDE  Ov;
+    STATIC EFI_HANDLE             OvHandle = NULL;
+
+    Ov.Version     = 1;
+    Ov.Capability  = DbySdOverrideCapability;
+    Ov.NotifyPhase = NULL;
+
+    S2 = gBS->InstallProtocolInterface (
+                &OvHandle,
+                &gEdkiiSdMmcOverrideProtocolGuid,
+                EFI_NATIVE_INTERFACE,
+                &Ov
+                );
+    CKSAY (L"  [ck]    override install -> %r\r\n", S2);
+
+    SdHandle = NULL;
+    S2 = RegisterNonDiscoverableMmioDevice (
+           NonDiscoverableDeviceTypeSdhci,
+           NonDiscoverableDeviceDmaTypeNonCoherent,
+           DbySdDeviceInitialize,
+           &SdHandle,
+           1,
+           DBY_APP_SDCC_BASE,
+           DBY_APP_SDCC_SIZE
+           );
+    CKSAY (L"  [ck]    register -> %r  handle=%p\r\n", S2, SdHandle);
+
+    if (!EFI_ERROR (S2) && (SdHandle != NULL)) {
+      S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+      CKSAY (L"  [ck]    connect #1 -> %r\r\n", S2);
+      S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+      CKSAY (L"  [ck]    connect #2 -> %r\r\n", S2);
+      S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+      CKSAY (L"  [ck]    connect #3 -> %r\r\n", S2);
+    } else {
+      CKSAY (L"  [ck]    !! register 失败，不 connect\r\n");
+    }
+
+    P2 = NULL;
+    S2 = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &P2);
+    CKSAY (L"  [ck]    PassThru now : %s\r\n", EFI_ERROR (S2) ? L"MISSING" : L"PRESENT");
+
+    P2 = NULL;
+    S2 = gBS->LocateProtocol (&gEfiBlockIoProtocolGuid, NULL, &P2);
+    CKSAY (L"  [ck]    BlockIo  now : %s\r\n", EFI_ERROR (S2) ? L"MISSING" : L"PRESENT");
+  }
 
   CKSAY (L"  [ck] --- done ---\r\n");
 
