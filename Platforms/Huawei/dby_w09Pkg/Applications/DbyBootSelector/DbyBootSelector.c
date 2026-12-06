@@ -1093,6 +1093,87 @@ DbyW09ClockProbe (
       }
     }
 
+    //
+    // ⑨b 点名调用 NonDiscoverablePciDeviceDxe 的 Supported() 和 Start()。
+    //
+    // 为什么必须单独做：ConnectController 在「没有任何 binding 的 Start() 成功」
+    // 时返回 EFI_NOT_FOUND。Supported() 成功但 Start() 失败，症状与「没人认这个
+    // 设备」完全一样，光看 NOT_FOUND 分不出来。
+    //
+    // 上游 Start() 只有两个失败点：
+    //   ① OpenProtocol(EFI_OPEN_PROTOCOL_BY_DRIVER) 失败
+    //   ② InstallProtocolInterface(gEfiPciIoProtocolGuid) 失败 —— 即该 handle 上
+    //      已经有 PciIo 了
+    // 注意 Device->Initialize 并不在 Start() 里调用，它是 PciIo 首次使用时才触发，
+    // 所以指纹校验失败不会让 Start() 失败，别往那个方向想。
+    //
+    // 驱动真实名字是 "PCI I/O protocol emulation driver for non-discoverable devices"，
+    // 按 "non-discover" 子串认，别按 "NonDis" 认 —— 早一版就是这里匹配错了。
+    //
+    CKSAY (L"  [ck] 9b.call its Supported()/Start() directly\r\n");
+    {
+      EFI_HANDLE                  *B2H;
+      UINTN                        B2N;
+      UINTN                        b2i;
+      EFI_DRIVER_BINDING_PROTOCOL *B2D;
+      EFI_COMPONENT_NAME2_PROTOCOL *B2C;
+      CHAR16                      *B2M;
+      EFI_STATUS                   B2S;
+      BOOLEAN                      B2Hit;
+
+      B2H = NULL;
+      B2N = 0;
+      if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiDriverBindingProtocolGuid, NULL, &B2N, &B2H)) && (B2H != NULL)) {
+        for (b2i = 0; (b2i < B2N) && (b2i < 64); b2i++) {
+          B2D = NULL;
+          if (EFI_ERROR (gBS->HandleProtocol (B2H[b2i], &gEfiDriverBindingProtocolGuid, (VOID **)&B2D)) || (B2D == NULL)) {
+            continue;
+          }
+
+          B2C = NULL;
+          B2M = NULL;
+          if (EFI_ERROR (gBS->HandleProtocol (B2D->DriverBindingHandle, &gEfiComponentName2ProtocolGuid, (VOID **)&B2C)) || (B2C == NULL)) {
+            continue;
+          }
+
+          if (EFI_ERROR (B2C->GetDriverName (B2C, "en-US", &B2M)) || (B2M == NULL)) {
+            continue;
+          }
+
+          B2Hit = FALSE;
+          {
+            CONST CHAR16 *q = B2M;
+            while (*q != L'\0') {
+              if (((q[0] == L'n') || (q[0] == L'N')) && (q[1] == L'o') && (q[2] == L'n') &&
+                  (q[3] == L'-') && ((q[4] == L'd') || (q[4] == L'D'))) {
+                B2Hit = TRUE;
+                break;
+              }
+
+              q++;
+            }
+          }
+
+          if (B2Hit && (Devs != NULL) && (DevCount > 0)) {
+            B2S = B2D->Supported (B2D, Devs[0], NULL);
+            CKSAY (L"  [ck]     its Supported -> %r\r\n", B2S);
+            if (!EFI_ERROR (B2S)) {
+              B2S = B2D->Start (B2D, Devs[0], NULL);
+              CKSAY (L"  [ck]     its Start     -> %r\r\n", B2S);
+            } else {
+              CKSAY (L"  [ck]     (Supported 失败，不调 Start)\r\n");
+            }
+          }
+
+          FreePool (B2M);
+        }
+
+        FreePool (B2H);
+      } else {
+        CKSAY (L"  [ck]     (拿不到 DriverBinding 列表)\r\n");
+      }
+    }
+
 
   //
   // DriverBinding 总数：每个已 dispatch 的驱动都会注册一个。
