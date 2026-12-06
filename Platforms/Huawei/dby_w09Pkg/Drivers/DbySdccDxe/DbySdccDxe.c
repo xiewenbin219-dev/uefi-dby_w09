@@ -43,7 +43,12 @@
 #include <Library/UefiRuntimeServicesTableLib.h>
 #include <Library/NonDiscoverableDeviceRegistrationLib.h>
 
-#include <Protocol/EdkiiSdMmcOverride.h>
+//
+// 注意头文件名：上游叫 Protocol/SdMmcOverride.h。
+// 「Edkii」前缀只出现在协议 GUID 变量名（gEdkiiSdMmcOverrideProtocolGuid）
+// 和类型名里，文件本身没有这个前缀 —— 照着类型名去写 include 必然文件找不到。
+//
+#include <Protocol/SdMmcOverride.h>
 
 #ifndef DBY_SDCC_BASE
 #define DBY_SDCC_BASE        0x08804000ULL
@@ -506,6 +511,12 @@ DbySdccDxeEntryPoint (
   //   而那个 Start 正是被我们下面的 RegisterNonDiscoverableMmioDevice 触发的。
   //   装晚了它拿到 NULL，卡检测照样会跑，slot 照样被跳过。
   //
+  //
+  // 结构里第一个是 Version。当前 SdMmcPciHcDxe 并不读它（只 LocateProtocol，
+  // 全程没有 mOverride->Version 的引用），但按规范填上，将来上游若加了校验
+  // 也不会因为拿到 0 而被拒。
+  //
+  mSdMmcOverride.Version     = 1;
   mSdMmcOverride.Capability  = DbySdMmcOverrideCapability;
   mSdMmcOverride.NotifyPhase = NULL;
 
