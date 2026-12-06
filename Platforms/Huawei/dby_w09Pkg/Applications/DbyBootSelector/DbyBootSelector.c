@@ -42,6 +42,7 @@
 
 #include <Protocol/DevicePath.h>
 #include <Protocol/DriverBinding.h>            /* EFI_DRIVER_BINDING_PROTOCOL */
+#include <Protocol/PciIo.h>                 /* EFI_PCI_IO_PROTOCOL / EFI_PCI_DEVICE_ENABLE */
 #include <Protocol/SdMmcOverride.h>             /* EDKII_SD_MMC_OVERRIDE */
 #include <Protocol/BlockIo.h>
 #include <Library/NonDiscoverableDeviceRegistrationLib.h>
