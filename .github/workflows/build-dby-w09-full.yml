@@ -92,16 +92,17 @@ jobs:
                      "  INF " + REG_INF, REG_INF)
 
           # ---- SD 栈：自研 DbySdccDxe + 三个 EDK2 标准模块 ----
-          # 反序插入（ins_before 是往 anchor 前插，后插的排更前），
-          # DbySdccDxe 必须最先插 => 最终落在最靠后（紧贴 DiskIoDxe），
-          # 这样它的 EntryPoint 跑到时，NonDiscoverable / SdMmc / SdDxe
-          # 三个的 DriverBinding 都已经注册好了，ConnectController 才找得到目标。
-          # 最终 DXE dispatch 顺序 = NonDisc → SdMmcPciHcDxe → SdDxe → DbySdccDxe → DiskIo
+          # ins_before 是 `s.find(anchor)` 后插在 anchor 紧前面 => 后插的排在更后面，
+          # 所以**列表顺序就是最终 DXE.inc 顺序**（这一点实测确认过两次：
+          # 列表 [DbySdcc,SdDxe,SdMmc,NonDisc] 落地后正是 46/47/48/49 行同序）。
+          # DbySdccDxe 必须排在最后 —— 它的 EntryPoint 里要 ConnectController，
+          # 那时 NonDiscoverable / SdMmc / SdDxe 三个的 DriverBinding 得已经注册好。
+          # 目标 dispatch 顺序 = NonDisc → SdMmcPciHcDxe → SdDxe → DbySdccDxe → DiskIo
           for line in [
-              "  INF " + SDCC_INF,                                                                       # 最先插 → 最终最靠后（紧贴 DiskIoDxe）
-              "  INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf",
+              "  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf",
               "  INF MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf",
-              "  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf",  # 最后插 → 最终最靠前
+              "  INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf",
+              "  INF " + SDCC_INF,                          # 最后一位：它跑的时候上面三个 binding 都在
           ]:
               ins_before(dxe, "  INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf", line, line)
 
