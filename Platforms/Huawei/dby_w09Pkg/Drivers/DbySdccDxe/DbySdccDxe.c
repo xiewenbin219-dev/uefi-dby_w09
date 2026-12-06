@@ -294,7 +294,12 @@ DbySdccInitialize (
   Base = (UINTN)DBY_SDCC_BASE;
 
   Caps    = MmioRead32 (Base + SDHCI_CAPABILITIES);
-  Ver     = MmioRead32 (Base + SDHCI_VERSION) & 0xFFFF;
+  //
+  // VERSION 在偏移 0xFE，是 16 位寄存器。
+  // 用 MmioRead32 读它必然踩 IoLibNoIo.c 的 ASSERT ((address & 3) == 0)：
+  //   0xFE & 3 == 2 → 未对齐 → 断言炸掉，后面的指纹校验一行都跑不到。
+  //
+  Ver     = (UINT32)MmioRead16 (Base + SDHCI_VERSION);
   MaxCur  = MmioRead32 (Base + SDHCI_MAX_CURRENT);
   Present = MmioRead32 (Base + SDHCI_PRESENT_STATE);
 
