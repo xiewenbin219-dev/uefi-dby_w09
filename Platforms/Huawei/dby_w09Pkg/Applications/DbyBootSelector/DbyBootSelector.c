@@ -847,6 +847,57 @@ DbyW09ClockProbe (
   Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
   CKSAY (L"  [ck]   SdMmcPassThru     : %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
 
+  //
+  // ⑨ 现场勘查：把 NonDiscoverable 设备 handle 上的协议状态、以及当场
+  //    ConnectController 的返回值全打出来。这一层能区分两件事：
+  //      · DevicePath 到底装上没有（装了但没有别的协议＝Supported 别处失败）
+  //      · ConnectController 现在能不能绑上（能＝DXE 阶段调得太早，
+  //        那时 SdMmcPciHcDxe 还没 dispatch；不能＝Supported 本身不过）
+  //
+  CKSAY (L"  [ck] 9.inspect non-discoverable devices\r\n");
+  {
+    EFI_HANDLE  *Devs;
+    UINTN        DevCount;
+    UINTN        i;
+    VOID        *Prot;
+
+    Devs     = NULL;
+    DevCount = 0;
+    Status   = gBS->LocateHandleBuffer (
+                      ByProtocol,
+                      &gEdkiiNonDiscoverableDeviceProtocolGuid,
+                      NULL,
+                      &DevCount,
+                      &Devs
+                      );
+    CKSAY (L"  [ck]   NonDisc handles = %d (status %r)\r\n", (UINT32)DevCount, Status);
+
+    for (i = 0; (Devs != NULL) && (i < DevCount) && (i < 4); i++) {
+      Prot   = NULL;
+      Status = gBS->HandleProtocol (Devs[i], &gEfiDevicePathProtocolGuid, &Prot);
+      CKSAY (L"  [ck]     h%d DevicePath : %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+
+      Prot   = NULL;
+      Status = gBS->HandleProtocol (Devs[i], &gEfiPciIoProtocolGuid, &Prot);
+      CKSAY (L"  [ck]     h%d PciIo      : %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+
+      Status = gBS->ConnectController (Devs[i], NULL, NULL, TRUE);
+      CKSAY (L"  [ck]     h%d Connect    : %r\r\n", (UINT32)i, Status);
+
+      Prot   = NULL;
+      Status = gBS->HandleProtocol (Devs[i], &gEfiPciIoProtocolGuid, &Prot);
+      CKSAY (L"  [ck]     h%d PciIo after: %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+    }
+
+    if (Devs != NULL) {
+      FreePool (Devs);
+    }
+  }
+
+  Prot   = NULL;
+  Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Prot);
+  CKSAY (L"  [ck]   PassThru after connect: %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+
   CKSAY (L"  [ck] --- done ---\r\n");
 
   #undef CKSAY
