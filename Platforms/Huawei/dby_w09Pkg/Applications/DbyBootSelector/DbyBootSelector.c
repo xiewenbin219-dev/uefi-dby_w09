@@ -872,10 +872,12 @@ DbyW09ClockProbe (
   //
   CKSAY (L"  [ck] 9.inspect non-discoverable devices\r\n");
   {
-    EFI_HANDLE  *Devs;
-    UINTN        DevCount;
-    UINTN        i;
-    VOID        *Prot;
+    EFI_HANDLE                        *Devs;
+    UINTN                              DevCount;
+    UINTN                              i;
+    VOID                              *Prot;
+    NON_DISCOVERABLE_DEVICE           *Dev;
+    EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Desc;
 
     Devs     = NULL;
     DevCount = 0;
@@ -903,10 +905,66 @@ DbyW09ClockProbe (
       Prot   = NULL;
       Status = gBS->HandleProtocol (Devs[i], &gEfiPciIoProtocolGuid, &Prot);
       CKSAY (L"  [ck]     h%d PciIo after: %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+
+      //
+      // 把 NON_DISCOVERABLE_DEVICE 结构体本身读出来。NonDiscoverablePciDeviceDxe
+      // 的 Supported() 只判两件事：Device->Type 是否在它的白名单里、以及
+      // Device->Resources 是否全部为 MMIO 描述符。这两样只要一项不对，它就
+      // 返回 UNSUPPORTED，于是 ConnectController 得到 NOT_FOUND。
+      // 与其猜，不如直接把实际值打出来看。
+      //
+      Dev = NULL;
+      Status = gBS->HandleProtocol (
+                      Devs[i],
+                      &gEdkiiNonDiscoverableDeviceProtocolGuid,
+                      (VOID **)&Dev
+                      );
+      if (!EFI_ERROR (Status) && (Dev != NULL)) {
+        CKSAY (L"  [ck]     h%d Type=%g\r\n", (UINT32)i, Dev->Type);
+        CKSAY (L"  [ck]     h%d DmaType=%d Init=%p\r\n",
+               (UINT32)i, (UINT32)Dev->DmaType, Dev->Initialize);
+
+        Desc = Dev->Resources;
+        if (Desc != NULL) {
+          CKSAY (L"  [ck]     h%d Res: Desc=0x%x ResType=0x%x Base=0x%lx Len=0x%lx\r\n",
+                 (UINT32)i,
+                 (UINT32)Desc->Desc,
+                 (UINT32)Desc->ResType,
+                 (UINT64)Desc->AddrRangeMin,
+                 (UINT64)Desc->AddrLen);
+        } else {
+          CKSAY (L"  [ck]     h%d Res: NULL\r\n", (UINT32)i);
+        }
+      } else {
+        CKSAY (L"  [ck]     h%d NonDisc protocol unreadable: %r\r\n", (UINT32)i, Status);
+      }
     }
 
     if (Devs != NULL) {
       FreePool (Devs);
+    }
+  }
+
+  //
+  // DriverBinding 总数：每个已 dispatch 的驱动都会注册一个。
+  // 数字太少说明有一批驱动压根没被 dispatch，那样 ConnectController 自然谁也找不到。
+  //
+  {
+    EFI_HANDLE  *DbHandles;
+    UINTN        DbCount;
+
+    DbHandles = NULL;
+    DbCount   = 0;
+    Status    = gBS->LocateHandleBuffer (
+                       ByProtocol,
+                       &gEfiDriverBindingProtocolGuid,
+                       NULL,
+                       &DbCount,
+                       &DbHandles
+                       );
+    CKSAY (L"  [ck]   DriverBindings = %d (status %r)\r\n", (UINT32)DbCount, Status);
+    if (DbHandles != NULL) {
+      FreePool (DbHandles);
     }
   }
 
