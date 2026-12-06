@@ -1003,6 +1003,63 @@ DbyW09ClockProbe (
       CKSAY (L"  [ck]     h%d PciIo after: %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
 
       //
+      // 直接复现 NonDiscoverablePciDeviceDxe::Supported() 的第一步。
+      // 它开头就是 OpenProtocol(..., EFI_OPEN_PROTOCOL_BY_DRIVER)，这一步失败
+      // 会立刻 return，后面的 Type / Resources 检查根本不会执行 —— 也就是说
+      // ConnectController 报 NOT_FOUND 完全可能只是卡在这里（协议已被别人
+      // 以 BY_DRIVER 占用）。量出来就知道 Supported() 到底死在哪一步。
+      //
+      Dev    = NULL;
+      Status = gBS->OpenProtocol (
+                      Devs[i],
+                      &gEdkiiNonDiscoverableDeviceProtocolGuid,
+                      (VOID **)&Dev,
+                      gImageHandle,
+                      Devs[i],
+                      EFI_OPEN_PROTOCOL_BY_DRIVER
+                      );
+      CKSAY (L"  [ck]     h%d OpenByDriver: %r\r\n", (UINT32)i, Status);
+      if (!EFI_ERROR (Status)) {
+        gBS->CloseProtocol (
+               Devs[i],
+               &gEdkiiNonDiscoverableDeviceProtocolGuid,
+               gImageHandle,
+               Devs[i]
+               );
+      }
+
+      //
+      // 把整条资源数组走一遍：Supported() 是按 Desc->Len 递进的，
+      // 一旦 Len 不对就会跑飞，最后撞到非 MEM 描述符而返回 UNSUPPORTED。
+      //
+      Dev = NULL;
+      if (!EFI_ERROR (gBS->HandleProtocol (Devs[i], &gEdkiiNonDiscoverableDeviceProtocolGuid, (VOID **)&Dev)) && (Dev != NULL)) {
+        Desc = Dev->Resources;
+        if (Desc != NULL) {
+          UINTN ri;
+          for (ri = 0; (ri < 4) && (Desc->Desc != 0x79); ri++) {
+            CKSAY (
+              L"  [ck]     res%d Desc=0x%02x ResType=0x%02x Len=0x%x Base=0x%lx RangeLen=0x%lx\r\n",
+              (UINT32)ri,
+              (UINT32)Desc->Desc,
+              (UINT32)Desc->ResType,
+              (UINT32)Desc->Len,
+              (UINT64)Desc->AddrRangeMin,
+              (UINT64)Desc->AddrLen
+              );
+            if (Desc->Len == 0) {
+              CKSAY (L"  [ck]     !! Len=0, 数组不完整\r\n");
+              break;
+            }
+
+            Desc = (EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *)((UINT8 *)Desc + Desc->Len + 3);
+          }
+
+          CKSAY (L"  [ck]     end tag seen: %s\r\n", (Desc != NULL) && (Desc->Desc == 0x79) ? L"YES" : L"NO");
+        }
+      }
+
+      //
       // 把 NON_DISCOVERABLE_DEVICE 结构体本身读出来。NonDiscoverablePciDeviceDxe
       // 的 Supported() 只判两件事：Device->Type 是否在它的白名单里、以及
       // Device->Resources 是否全部为 MMIO 描述符。这两样只要一项不对，它就
@@ -1213,11 +1270,19 @@ DbyW09ClockProbe (
       }
 
       CKSAY (L"  [ck]    %d. %s\r\n", (UINT32)k, Nm);
+      //
+      // 注意：这个驱动的 ComponentName 里写的是
+      //   "PCI I/O protocol emulation driver for non-discoverable devices"
+      // 不含 "NonDis" 前缀。早一版按 "NonDis" 匹配，永远 0 命中，
+      // 于是把"驱动已加载"误报成 NOT LOADED，白绕一圈。
+      // 改成匹配小写的 "non-discover"（大小写不敏感地逐字符看两种写法）。
+      //
       {
         CONST CHAR16 *q = Nm;
         while (*q != L'\0') {
-          if ((q[0] == L'N') && (q[1] == L'o') && (q[2] == L'n') &&
-              (q[3] == L'D') && (q[4] == L'i') && (q[5] == L's')) {
+          // "non-discoverable" / "Non-Discoverable" 两种写法都认
+          if (((q[0] == L'n') || (q[0] == L'N')) && (q[1] == L'o') && (q[2] == L'n') &&
+              (q[3] == L'-') && ((q[4] == L'd') || (q[4] == L'D'))) {
             mSdNonDiscFound = TRUE;
             break;
           }
