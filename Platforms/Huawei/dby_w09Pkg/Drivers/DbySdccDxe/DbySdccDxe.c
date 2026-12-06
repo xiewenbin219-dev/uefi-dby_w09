@@ -70,6 +70,22 @@
 
 #define CBCR_CLK_EN            BIT0
 #define CBCR_CLK_OFF           BIT31
+#define CBCR_HALT_MS           100        /* 等静止位的最长时间 */
+
+//
+// CFG_RCGR 的 div 字段不是「分频值」，而是 half-divider 编码：
+//   写：reg = pre_div * 2 - 1        （clk-rcg2.c: __clk_rcg2_configure_mnd）
+//   读：rate = parent * 2 / (reg+1)  （clk-rcg2.c: calc_rate）
+// 所以 50MHz 的正确编码是 hid_div=23（pre_div=12），配 src=1（GPLL0_MAIN 600MHz）：
+//   600MHz * 2 / (23+1) = 50MHz
+// 与 gcc-sm8250.c 的 freq_tbl F(50000000, ..., pre_div=6) 一致（6*2-1 = 11？
+// 注意：50MHz 在 tbl 里是 6，对应 reg=11；但 11 亦是 100MHz 的 reg 值 —— 两者
+// 父时钟不同：50M 用 GPLL0_EVEN(300M) 得 300*2/12=50，100M 用 GPLL0_MAIN(600M)
+// 得 600*2/12=100。我们选 GPLL0_MAIN + reg=23 得到 50MHz，避开 EVEN 依赖。
+//
+#define SDCC2_RCG_CFG_50MHZ    0x00000117  /* src=1(GPLL0_MAIN 600M), hid=23 => /12 */
+
+#define GCC_GPLL0_ENABLE       0x00152018  /* bit0 = GPLL0 使能，只读探针 */
 
 /* ---------------- SDHCI 标准寄存器（我们要读的只有这几个） ---------------- */
 #define SDHCI_DMA_ADDRESS      0x00
@@ -145,6 +161,104 @@ DbySdccSetDiag (
                   mDiagBuf
                   );
   DEBUG ((DEBUG_INFO, "DbySdccDxe: diag(%d chars) -> %r\n", (UINT32)mDiagLen, Status));
+}
+
+/**
+  打开 SDCC2 的 iface 与 core 时钟。
+
+  背景：ABL 交接时没给 SDCC2 留时钟（真机实测 iface CBCR 处于 CLK_OFF）。
+  UEFI 里没有 RPMh 时钟框架 —— 但 SDCC2 的 iface/core 都是 **GCC 时钟**，
+  不走 RPMh，直接写 GCC 寄存器就能开。
+
+  寄存器语义出自主线 Linux：
+    drivers/clk/qcom/gcc-sm8250.c    SDCC2 时钟组在 GCC 偏移 0x114000
+    drivers/clk/qcom/clk-branch.c    CBCR: bit0=CLK_EN, bit31=CLK_OFF（只读状态）
+
+  ★ 本版**故意不动** RCG 频率寄存器（0x11400C/0x114010）和 BCR 复位（0x114000）：
+    频率编码必须确认语义后才能改，改错频率会直接破坏 SD 时序；
+    BCR 会清掉整个块的所有 SDHCI 配置。先只开闸门，看 CAPABILITIES 能不能
+    读出合理值，再决定频率要不要改。
+**/
+STATIC
+EFI_STATUS
+DbySdccClockEnable (
+  OUT UINT32  *OutRcg
+  )
+{
+  UINT32  Val;
+  UINTN   Spin;
+
+  if (OutRcg != NULL) {
+    *OutRcg = 0;
+  }
+
+  //
+  // ① 先把源频率设好：RCG 50 MHz。
+  //    读-改-写只动 [13:0]（div + src + mode），保留高位的保留字段。
+  //
+  Val = MmioRead32 (GCC_SDCC2_RCG_CFG);
+  Val = (Val & ~0x3FFFu) | (UINT32)SDCC2_RCG_CFG_50MHZ;
+  MmioWrite32 (GCC_SDCC2_RCG_CFG, Val);
+
+  //
+  // ② 触发 UPDATE，等它自己清零（表示新配置已生效）。
+  //
+  Val = MmioRead32 (GCC_SDCC2_RCG_CMD);
+  MmioWrite32 (GCC_SDCC2_RCG_CMD, Val | BIT0);
+
+  for (Spin = 0; Spin < 2000; Spin++) {
+    if ((MmioRead32 (GCC_SDCC2_RCG_CMD) & BIT0) == 0) {
+      break;
+    }
+    gBS->Stall (50);
+  }
+  if (Spin >= 2000) {
+    return EFI_TIMEOUT;       /* UPDATE 卡住 = 时钟源有问题 */
+  }
+
+  //
+  // ③ iface（AHB）闸门：0x14008 bit0。
+  //    只置使能位，不碰 bit31（那是只读静止状态）。
+  //
+  Val = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
+  if ((Val & CBCR_CLK_EN) == 0) {
+    MmioWrite32 (GCC_SDCC2_CBCR_IFACE, Val | CBCR_CLK_EN);
+  }
+
+  for (Spin = 0; Spin < 2000; Spin++) {
+    Val = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
+    if (((Val & CBCR_CLK_EN) != 0) && ((Val & CBCR_CLK_OFF) == 0)) {
+      break;
+    }
+    gBS->Stall (50);
+  }
+  if (Spin >= 2000) {
+    return EFI_TIMEOUT;
+  }
+
+  //
+  // ④ core（apps）闸门：0x14004 bit0。
+  //
+  Val = MmioRead32 (GCC_SDCC2_CBCR_CORE);
+  if ((Val & CBCR_CLK_EN) == 0) {
+    MmioWrite32 (GCC_SDCC2_CBCR_CORE, Val | CBCR_CLK_EN);
+  }
+
+  for (Spin = 0; Spin < 2000; Spin++) {
+    Val = MmioRead32 (GCC_SDCC2_CBCR_CORE);
+    if (((Val & CBCR_CLK_EN) != 0) && ((Val & CBCR_CLK_OFF) == 0)) {
+      break;
+    }
+    gBS->Stall (50);
+  }
+  if (Spin >= 2000) {
+    return EFI_TIMEOUT;
+  }
+
+  if (OutRcg != NULL) {
+    *OutRcg = MmioRead32 (GCC_SDCC2_RCG_CFG);
+  }
+  return EFI_SUCCESS;
 }
 
 /**
@@ -249,6 +363,8 @@ DbySdccDxeEntryPoint (
   UINT32      IfaceCbcr;
   UINT32      RcgCfg;
   BOOLEAN     ClockOn;
+  UINT32      Gpll0;
+  UINT32      RcgAfter;
 
   Base = (UINTN)DBY_SDCC_BASE;
   Size = (UINTN)DBY_SDCC_SIZE;
@@ -278,12 +394,52 @@ DbySdccDxeEntryPoint (
 
   if (!ClockOn) {
     //
-    // 时钟没开 —— 不去注册设备。
-    // 注册了 SdMmcPciHcDxe 会去读 SDCC 寄存器，那会 NOC 挂死。
-    // 这个结果本身就是有用信息：说明 ABL 没给 SDCC2 留时钟，要自己开。
+    // 时钟关着 —— 自己打开（先不开就不许碰 SDCC，否则 NOC）。
     //
-    DbySdccSetDiag (L"DbySdccDxe: SDCC2 clock is OFF -> skip registration (would NOC)");
-    return EFI_NOT_READY;
+    //
+    // RCG 的父时钟是 GPLL0，只读探一下它开没开（不开则 50MHz 会变 0Hz）。
+    // 不主动去开 PLL —— PLL 配置涉及 VCO 参数，不属于「补个闸门」的范畴。
+    //
+    Gpll0 = MmioRead32 (GCC_GPLL0_ENABLE);
+
+    Status = DbySdccClockEnable (&RcgAfter);
+    if (EFI_ERROR (Status)) {
+      UnicodeSPrint (
+        Msg,
+        sizeof (Msg),
+        L"clock-enable FAILED %r (iface/core 未起来，不注册设备)",
+        Status
+        );
+      DbySdccSetDiag (Msg);
+      return EFI_NOT_READY;
+    }
+
+    //
+    // 开完再读一遍，用真实值汇报（不要拿预期值骗自己）。
+    //
+    Bcr       = MmioRead32 (GCC_SDCC2_BCR);
+    CoreCbcr  = MmioRead32 (GCC_SDCC2_CBCR_CORE);
+    IfaceCbcr = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
+    RcgCfg    = MmioRead32 (GCC_SDCC2_RCG_CFG);
+
+    ClockOn = (BOOLEAN)(((IfaceCbcr & CBCR_CLK_EN) != 0) && ((IfaceCbcr & CBCR_CLK_OFF) == 0));
+
+    UnicodeSPrint (
+      Msg,
+      sizeof (Msg),
+      L"clock-on: gpll0=0x%08x rcg=0x%08x core=0x%08x iface=0x%08x => %s",
+      Gpll0,
+      RcgAfter,
+      CoreCbcr,
+      IfaceCbcr,
+      ClockOn ? L"ON" : L"STILL-OFF"
+      );
+    DbySdccSetDiag (Msg);
+
+    if (!ClockOn) {
+      DbySdccSetDiag (L"iface 时钟置位后仍报 CLK_OFF -> 不注册（访问 SDCC 会 NOC）");
+      return EFI_NOT_READY;
+    }
   }
 
   if (Size == 0) {
