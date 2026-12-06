@@ -49,6 +49,7 @@
 // 和类型名里，文件本身没有这个前缀 —— 照着类型名去写 include 必然文件找不到。
 //
 #include <Protocol/SdMmcOverride.h>
+#include <Protocol/DevicePath.h>
 
 #ifndef DBY_SDCC_BASE
 #define DBY_SDCC_BASE        0x08804000ULL
@@ -186,6 +187,46 @@ DbySdccSetDiag (
     BCR 会清掉整个块的所有 SDHCI 配置。先只开闸门，看 CAPABILITIES 能不能
     读出合理值，再决定频率要不要改。
 **/
+/* ---------------- 给设备补 DevicePath ---------------- */
+//
+// 为什么必须自己补：
+//   NonDiscoverablePciDeviceDxe::Start() 只在自己那个 handle 上装 gEfiPciIoProtocolGuid，
+//   全文件找不到任何 InstallProtocolInterface(gEfiDevicePathProtocolGuid) ——
+//   也就是说它造出来的 PciIo 设备没有 DevicePath。
+//
+//   而 SdMmcPciHcDxe::Supported() 的第一件事就是
+//       gBS->OpenProtocol(Controller, &gEfiDevicePathProtocolGuid, ...)
+//   拿不到就直接 return，连 PciIo 和 ClassCode 都还没检查。
+//   ⇒ 设备注册成功、PciIo 也造出来了，但 SdMmcPciHcDxe 永远绑不上，
+//     表现为 SdMmcPassThru 协议 MISSING。
+//
+// 补一个 PCI 型 DevicePath 就够：SdMmcPciHcDxe 只是把 ParentDevicePath 存下来，
+// 后面 SdDxe 会在这个父路径上 append SD 设备路径节点，内容合理即可。
+//
+#pragma pack(1)
+typedef struct {
+  PCI_DEVICE_PATH           Pci;
+  EFI_DEVICE_PATH_PROTOCOL  End;
+} DBY_SDCC_DEVICE_PATH;
+#pragma pack()
+
+STATIC DBY_SDCC_DEVICE_PATH  mSdccDevicePath = {
+  {
+    {
+      HARDWARE_DEVICE_PATH,
+      HW_PCI_DP,
+      { (UINT8)sizeof (PCI_DEVICE_PATH), (UINT8)(sizeof (PCI_DEVICE_PATH) >> 8) }
+    },
+    0,                                   // Function
+    0                                    // Device
+  },
+  {
+    END_DEVICE_PATH_TYPE,
+    END_ENTIRE_DEVICE_PATH_SUBTYPE,
+    { (UINT8)sizeof (EFI_DEVICE_PATH_PROTOCOL), (UINT8)(sizeof (EFI_DEVICE_PATH_PROTOCOL) >> 8) }
+  }
+};
+
 /* ---------------- SD/MMC override：关掉卡检测 ---------------- */
 
 STATIC EFI_HANDLE             mSdMmcOverrideHandle = NULL;
@@ -593,7 +634,36 @@ DbySdccDxeEntryPoint (
     }
   }
 
-  UnicodeSPrint (Msg, sizeof (Msg), L"DbySdccDxe: registered OK, waiting for SdMmcPciHcDxe");
+  //
+  // 注册成功后的两步收尾，缺任何一步 SdMmcPciHcDxe 都不会接手：
+  //   ① 补 DevicePath —— 它的 Supported() 第一步就要求这个协议
+  //   ② 主动 ConnectController —— 它是 UEFI_DRIVER（不是 DXE_DRIVER），
+  //     Supported/Start 只有被显式 connect 时才跑，不会自动响应新 handle
+  //
+  Status = gBS->InstallProtocolInterface (
+                  &Handle,
+                  &gEfiDevicePathProtocolGuid,
+                  EFI_NATIVE_INTERFACE,
+                  &mSdccDevicePath
+                  );
+  if (EFI_ERROR (Status)) {
+    UnicodeSPrint (Msg, sizeof (Msg), L"install DevicePath FAILED %r", Status);
+    DbySdccSetDiag (Msg);
+    return Status;
+  }
+
+  DbySdccSetDiag (L"DevicePath installed (PCI) -> SdMmcPciHcDxe::Supported can pass");
+
+  //
+  // 连两次：
+  //   第一次让 NonDiscoverablePciDeviceDxe 在我们这个 handle 上装好 PciIo；
+  //   第二次 SdMmcPciHcDxe 才拿得到 PciIo（它按 DriverBinding 注册顺序遍历，
+  //   可能排在 NonDiscoverable 前面，所以单次 connect 不保证顺序）。
+  //
+  gBS->ConnectController (Handle, NULL, NULL, TRUE);
+  gBS->ConnectController (Handle, NULL, NULL, TRUE);
+
+  UnicodeSPrint (Msg, sizeof (Msg), L"DbySdccDxe: registered + connected (waiting for SdMmcPciHcDxe)");
   DbySdccSetDiag (Msg);
 
   return EFI_SUCCESS;
