@@ -798,6 +798,8 @@ DbyW09ClockProbe (
   #undef CKSAY
 }
 
+STATIC
+VOID
 DrawMenu (
   IN UINTN  Selected
   )
