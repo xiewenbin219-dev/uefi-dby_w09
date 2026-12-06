@@ -698,6 +698,17 @@ TotalItemCount (
 
 #define CK_SPIN_MAX               400
 
+//
+// 屏幕只有固定行数，前面步骤一多就会把关键结果顶出可视区。
+// 这里把判定要用的几个结果留下来，最后统一打一份摘要钉在屏幕末尾。
+//
+STATIC EFI_STATUS  mSdConn1   = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdConn2   = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdConn3   = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdReg     = EFI_NOT_STARTED;
+STATIC BOOLEAN     mSdOvDone  = FALSE;
+STATIC BOOLEAN     mSdNonDiscFound = FALSE;
+
 #ifndef DBY_APP_SDCC_BASE
 #define DBY_APP_SDCC_BASE        0x08804000ULL
 #endif
@@ -1115,6 +1126,7 @@ DbyW09ClockProbe (
                 &Ov
                 );
     CKSAY (L"  [ck]    override install -> %r\r\n", S2);
+    mSdOvDone = (BOOLEAN)!EFI_ERROR (S2);
 
     SdHandle = NULL;
     S2 = RegisterNonDiscoverableMmioDevice (
@@ -1127,14 +1139,18 @@ DbyW09ClockProbe (
            DBY_APP_SDCC_SIZE
            );
     CKSAY (L"  [ck]    register -> %r  handle=%p\r\n", S2, SdHandle);
+    mSdReg = S2;
 
     if (!EFI_ERROR (S2) && (SdHandle != NULL)) {
       S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
       CKSAY (L"  [ck]    connect #1 -> %r\r\n", S2);
+      mSdConn1 = S2;
       S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
       CKSAY (L"  [ck]    connect #2 -> %r\r\n", S2);
+      mSdConn2 = S2;
       S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
       CKSAY (L"  [ck]    connect #3 -> %r\r\n", S2);
+      mSdConn3 = S2;
     } else {
       CKSAY (L"  [ck]    !! register 失败，不 connect\r\n");
     }
@@ -1147,6 +1163,95 @@ DbyW09ClockProbe (
     S2 = gBS->LocateProtocol (&gEfiBlockIoProtocolGuid, NULL, &P2);
     CKSAY (L"  [ck]    BlockIo  now : %s\r\n", EFI_ERROR (S2) ? L"MISSING" : L"PRESENT");
   }
+
+  //
+  // ⑪ 把系统里每个 DriverBinding 的驱动名打出来。
+  //
+  //   为什么需要这一步：connect 返回 EFI_NOT_FOUND 只说明"没有任何 DriverBinding
+  //   认这个设备"，但分不清是「那个驱动没 dispatch」还是「它 dispatch 了却拒了」。
+  //   DriverBindings 总数只有 20（完整固件一般 30-60）本身就是「有一批 UEFI_DRIVER
+  //   从没被加载」的旁证。把名字列出来就能直接确认 NonDiscoverablePciDeviceDxe
+  //   到底在不在这个列表里 —— 在 ⇒ 它 Supported() 拒绝了；不在 ⇒ 它压根没跑。
+  //
+  CKSAY (L"  [ck] 11.driver bindings on screen\r\n");
+  {
+    EFI_HANDLE                     *DH;
+    UINTN                           DN;
+    UINTN                           k;
+    EFI_DRIVER_BINDING_PROTOCOL    *D2;
+    EFI_COMPONENT_NAME2_PROTOCOL   *Cn;
+    CHAR16                         *Nm;
+    EFI_STATUS                      S3;
+
+    DH = NULL;
+    DN = 0;
+    S3 = gBS->LocateHandleBuffer (
+                ByProtocol,
+                &gEfiDriverBindingProtocolGuid,
+                NULL,
+                &DN,
+                &DH
+                );
+    CKSAY (L"  [ck]    total=%d (%r)\r\n", (UINT32)DN, S3);
+
+    for (k = 0; (DH != NULL) && (k < DN) && (k < 40); k++) {
+      D2 = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (DH[k], &gEfiDriverBindingProtocolGuid, (VOID **)&D2)) || (D2 == NULL)) {
+        continue;
+      }
+
+      Cn = NULL;
+      Nm = NULL;
+      if (EFI_ERROR (gBS->HandleProtocol (D2->DriverBindingHandle, &gEfiComponentName2ProtocolGuid, (VOID **)&Cn)) || (Cn == NULL)) {
+        CKSAY (L"  [ck]    %d. (no name) ver=%d\r\n", (UINT32)k, (UINT32)D2->Version);
+        continue;
+      }
+
+      if (EFI_ERROR (Cn->GetDriverName (Cn, "en-US", &Nm)) || (Nm == NULL)) {
+        CKSAY (L"  [ck]    %d. (unnamed) ver=%d\r\n", (UINT32)k, (UINT32)D2->Version);
+        continue;
+      }
+
+      CKSAY (L"  [ck]    %d. %s\r\n", (UINT32)k, Nm);
+      {
+        CONST CHAR16 *q = Nm;
+        while (*q != L'\0') {
+          if ((q[0] == L'N') && (q[1] == L'o') && (q[2] == L'n') &&
+              (q[3] == L'D') && (q[4] == L'i') && (q[5] == L's')) {
+            mSdNonDiscFound = TRUE;
+            break;
+          }
+
+          q++;
+        }
+      }
+      FreePool (Nm);
+    }
+
+    if (DH != NULL) {
+      FreePool (DH);
+    }
+  }
+
+  //
+  // 摘要钉在最后几行，保证滚屏也看得到。
+  //
+  CKSAY (L"\r\n  ===== SUMMARY =====\r\n");
+  CKSAY (L"  override   : %s\r\n", mSdOvDone ? L"OK" : L"FAIL");
+  CKSAY (L"  register   : %r\r\n", mSdReg);
+  CKSAY (L"  connect 1  : %r\r\n", mSdConn1);
+  CKSAY (L"  connect 2  : %r\r\n", mSdConn2);
+  CKSAY (L"  connect 3  : %r\r\n", mSdConn3);
+  CKSAY (L"  NonDiscDxe : %s\r\n", mSdNonDiscFound ? L"LOADED" : L"NOT LOADED");
+
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
+  CKSAY (L"  PassThru   : %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEfiBlockIoProtocolGuid, NULL, &Proto);
+  CKSAY (L"  BlockIo    : %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+  CKSAY (L"  ===================\r\n");
 
   CKSAY (L"  [ck] --- done ---\r\n");
 
