@@ -786,7 +786,12 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck] 6.read SDHCI @0x08804000\r\n");
   Caps = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CAPABILITIES));
   CKSAY (L"  [ck]   caps   =0x%08x\r\n", Caps);
-  Ver = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_VERSION));
+  //
+  // 偏移 0xFE 是 16 位寄存器，必须用 MmioRead16 —— 用 32 位读会踩
+  // IoLibNoIo.c 的 ASSERT ((address & 3) == 0)，程序当场断言在这里，
+  // 于是 caps 打出来了、version/present 永远打不出来。
+  //
+  Ver = (UINT32)MmioRead16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_VERSION));
   CKSAY (L"  [ck]   version=0x%04x\r\n", Ver & 0xFFFF);
   Present = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE));
   CKSAY (L"  [ck]   present=0x%08x card=%d\r\n", Present, (UINT32)((Present >> 16) & 1));
