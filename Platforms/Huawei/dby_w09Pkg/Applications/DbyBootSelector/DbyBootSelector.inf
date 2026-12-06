@@ -45,6 +45,10 @@
 # gEfiFileInfoGuid 是 GUID，不是 Protocol —— 只能放在这里。
 # 早一版误写进 [Protocols]，build 报 error 4000。
 #
+  gEdkiiSdMmcOverrideProtocolGuid
+  gEdkiiNonDiscoverableDeviceProtocolGuid
+  gEfiSdMmcPassThruProtocolGuid
+
 [Guids]
   gEfiGlobalVariableGuid
   gEfiFileInfoGuid
