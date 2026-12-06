@@ -421,13 +421,29 @@ DbyW09DiagSdcc (
   )
 {
   EFI_STATUS  Status;
-  CHAR16      Buf[256];
+  //
+  // ★ 缓冲区一定要够大。
+  //   DbySdccDxe 是多行累积写诊断（gcc / clock-on / override / ConnectController x2 / registered），
+  //   实测累计约 420+ 字符。这里原来只有 Buf[256]，GetVariable 会返回
+  //   EFI_BUFFER_TOO_SMALL，而代码把任何错误都当成「变量不存在」，
+  //   于是屏幕上永远显示 "(no DbySdDiag var -> DbySdccDxe never ran)"，
+  //   看起来像驱动没跑，其实它跑了、也写了，纯粹是读不出来。
+  //
+  CHAR16      Buf[1024];
   UINTN       Size;
 
   ZeroMem (Buf, sizeof (Buf));
   Size = sizeof (Buf) - sizeof (CHAR16);
 
   Status = gRT->GetVariable (L"DbySdDiag", &gEfiGlobalVariableGuid, NULL, &Size, Buf);
+  if (Status == EFI_BUFFER_TOO_SMALL) {
+    DbyDiagAppend (L"  [sdcc] (var too big, truncated)\r\n  [sdcc] ");
+    Buf[1023] = L'\0';
+    DbyDiagAppend (Buf);
+    DbyDiagAppend (L"\r\n");
+    return;
+  }
+
   if (EFI_ERROR (Status)) {
     DbyDiagAppend (L"  [sdcc] (no DbySdDiag var -> DbySdccDxe never ran)\r\n");
     return;
