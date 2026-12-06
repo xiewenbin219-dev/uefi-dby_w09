@@ -709,6 +709,16 @@ STATIC EFI_STATUS  mSdConn3   = EFI_NOT_STARTED;
 STATIC EFI_STATUS  mSdReg     = EFI_NOT_STARTED;
 STATIC BOOLEAN     mSdOvDone  = FALSE;
 STATIC BOOLEAN     mSdNonDiscFound = FALSE;
+// 9b 的结果要留到末尾摘要里打。屏幕上步骤输出太多，实时打印的那几行会被
+// 后面的驱动名列表顶出可视区 —— 用户报「没有 after enable」就是这么来的。
+STATIC BOOLEAN     mSd9bRan       = FALSE;
+STATIC EFI_STATUS  mSd9bSupported = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSd9bStart     = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSd9bPciBefore = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSd9bPciAfter  = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSd9bAttr      = EFI_NOT_STARTED;
+STATIC UINT32      mSd9bCaps      = 0xDEADBEEF;
+STATIC UINT32      mSd9bVer       = 0xDEAD;
 
 #ifndef DBY_APP_SDCC_BASE
 #define DBY_APP_SDCC_BASE        0x08804000ULL
@@ -1173,21 +1183,27 @@ DbyW09ClockProbe (
             //
             CKSAY (L"  [ck]     dev handle = %p\r\n", Devs[0]);
 
+            mSd9bRan = TRUE;
+
             B2P = NULL;
             B2S = gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+            mSd9bPciBefore = B2S;
             CKSAY (L"  [ck]     PciIo before Start: %r\r\n", B2S);
             if (!EFI_ERROR (B2S)) {
               gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
             }
 
             B2S = B2D->Supported (B2D, Devs[0], NULL);
+            mSd9bSupported = B2S;
             CKSAY (L"  [ck]     its Supported -> %r\r\n", B2S);
             if (!EFI_ERROR (B2S)) {
               B2S = B2D->Start (B2D, Devs[0], NULL);
+              mSd9bStart = B2S;
               CKSAY (L"  [ck]     its Start     -> %r\r\n", B2S);
 
               B2P = NULL;
               B2S = gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL);
+              mSd9bPciAfter = B2S;
               CKSAY (L"  [ck]     PciIo after  Start: %r\r\n", B2S);
               if (!EFI_ERROR (B2S)) {
                 gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
@@ -1206,6 +1222,7 @@ DbyW09ClockProbe (
                 EFI_STATUS AS;
 
                 AS = ((EFI_PCI_IO_PROTOCOL *)B2P)->Attributes ((EFI_PCI_IO_PROTOCOL *)B2P, EfiPciIoAttributeOperationEnable, Attr, NULL);
+                mSd9bAttr = AS;
                 CKSAY (L"  [ck]     PciIo.Attributes -> %r\r\n", AS);
                 gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
 
@@ -1214,6 +1231,8 @@ DbyW09ClockProbe (
                   Ce = MmioRead32 ((UINTN)DBY_APP_SDCC_BASE + 0x40);
                   Ca = MmioRead32 ((UINTN)DBY_APP_SDCC_BASE + 0xFC);
                   Cv = (UINT32)MmioRead16 ((UINTN)DBY_APP_SDCC_BASE + 0xFE);
+                  mSd9bCaps = Ce;
+                  mSd9bVer  = Cv;
                   CKSAY (L"  [ck]     after enable: caps=0x%08x ver=0x%04x raw40=0x%08x\r\n", Ce, Cv, Ca);
                 }
               }
@@ -1479,6 +1498,22 @@ DbyW09ClockProbe (
   CKSAY (L"  connect 2  : %r\r\n", mSdConn2);
   CKSAY (L"  connect 3  : %r\r\n", mSdConn3);
   CKSAY (L"  NonDiscDxe : %s\r\n", mSdNonDiscFound ? L"LOADED" : L"NOT LOADED");
+  CKSAY (L"--- 9b direct call ---\r\n");
+  if (mSd9bRan) {
+    CKSAY (L"  its Support: %r\r\n", mSd9bSupported);
+    CKSAY (L"  its Start  : %r\r\n", mSd9bStart);
+    CKSAY (L"  PciIo pre  : %r\r\n", mSd9bPciBefore);
+    CKSAY (L"  PciIo post : %r\r\n", mSd9bPciAfter);
+    CKSAY (L"  Attributes : %r\r\n", mSd9bAttr);
+    if (mSd9bCaps != 0xDEADBEEF) {
+      CKSAY (L"  caps       : 0x%08x\r\n", mSd9bCaps);
+      CKSAY (L"  ver        : 0x%04x\r\n", mSd9bVer);
+    } else {
+      CKSAY (L"  caps       : (未读到)\r\n");
+    }
+  } else {
+    CKSAY (L"  !! 9b 未执行（没找到 non-discoverable 驱动或设备）\r\n");
+  }
 
   Proto  = NULL;
   Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
