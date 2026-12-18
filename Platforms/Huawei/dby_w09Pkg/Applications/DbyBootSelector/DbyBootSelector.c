@@ -774,6 +774,13 @@ STATIC UINT32      mSdVer            = 0;
 STATIC UINT32      mSdPresent        = 0;
 STATIC BOOLEAN     mSdClkStable      = FALSE;
 STATIC UINT16      mSdClkCtrl        = 0;
+STATIC BOOLEAN     mSdMmcFound       = FALSE;
+STATIC EFI_STATUS  mSdMmcSup         = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdMmcStart       = EFI_NOT_STARTED;
+STATIC BOOLEAN     mSdDxeFound       = FALSE;
+STATIC EFI_STATUS  mSdDxeSup         = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdDxeStart       = EFI_NOT_STARTED;
+STATIC BOOLEAN     mSdGuidDone       = FALSE;
 
 #ifndef DBY_APP_SDCC_BASE
 #define DBY_APP_SDCC_BASE        0x08804000ULL
@@ -889,6 +896,211 @@ DbyGetDriverName2 (
   }
 
   return St;
+}
+
+//
+// SiliciumPkg.dsc.inc:112-114 明确设置了
+//   gEfiMdePkgTokenSpaceGuid.PcdComponentNameDisable|TRUE
+//   gEfiMdePkgTokenSpaceGuid.PcdComponentName2Disable|TRUE
+// 所以本固件里所有驱动都没有 ComponentName/ComponentName2 协议，
+// 按名字找驱动永远找不到。改从 EFI_LOADED_IMAGE_PROTOCOL.FilePath
+// 的 FV 文件节点 GUID 识别驱动镜像。
+//
+STATIC CONST EFI_GUID  mDbyNonDiscFileGuid = {
+  0x71FD84CD, 0x353B, 0x464D, { 0xB7, 0xA4, 0x6E, 0xA7, 0xB9, 0x69, 0x95, 0xCB }
+};
+STATIC CONST EFI_GUID  mDbySdMmcFileGuid = {
+  0x8E325979, 0x3FE1, 0x4927, { 0xAA, 0xE2, 0x8F, 0x5C, 0x4B, 0xD2, 0xAF, 0x0D }
+};
+STATIC CONST EFI_GUID  mDbySdDxeFileGuid = {
+  0x430AC2F7, 0xEEC6, 0x4093, { 0x94, 0xF7, 0x9F, 0x82, 0x5A, 0x7C, 0x1C, 0x40 }
+};
+
+/**
+  驱动镜像是否就是从 FileGuid 这个 FV 文件加载的。
+  只看 LoadedImage.FilePath 里 MEDIA_PIWG_FW_FILE_DP 节点的 FvFileName GUID。
+**/
+STATIC
+BOOLEAN
+DbyLoadedImageHasFvGuid (
+  IN EFI_HANDLE      ImageHandle,
+  IN CONST EFI_GUID  *FileGuid
+  )
+{
+  EFI_LOADED_IMAGE_PROTOCOL         *Loaded;
+  EFI_DEVICE_PATH_PROTOCOL          *Dp;
+  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *Node;
+  UINTN                             i;
+
+  if (ImageHandle == NULL) {
+    return FALSE;
+  }
+
+  Loaded = NULL;
+  if (EFI_ERROR (gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded)) ||
+      (Loaded == NULL) || (Loaded->FilePath == NULL)) {
+    return FALSE;
+  }
+
+  Dp = Loaded->FilePath;
+  for (i = 0; (i < 64) && !IsDevicePathEnd (Dp); i++) {
+    if ((DevicePathType (Dp) == MEDIA_DEVICE_PATH) &&
+        (DevicePathSubType (Dp) == MEDIA_PIWG_FW_FILE_DP) &&
+        (DevicePathNodeLength (Dp) == sizeof (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH))) {
+      Node = (MEDIA_FW_VOL_FILEPATH_DEVICE_PATH *)Dp;
+      if (CompareGuid (&Node->FvFileName, FileGuid)) {
+        return TRUE;
+      }
+    }
+
+    Dp = NextDevicePathNode (Dp);
+  }
+
+  return FALSE;
+}
+
+STATIC
+EFI_DRIVER_BINDING_PROTOCOL *
+DbyFindDriverBindingByGuid (
+  IN CONST EFI_GUID  *FileGuid
+  )
+{
+  EFI_HANDLE                   *Handles;
+  UINTN                        Count;
+  UINTN                        i;
+  EFI_DRIVER_BINDING_PROTOCOL  *Db;
+
+  Handles = NULL;
+  Count   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiDriverBindingProtocolGuid, NULL, &Count, &Handles)) ||
+      (Handles == NULL)) {
+    return NULL;
+  }
+
+  for (i = 0; i < Count; i++) {
+    Db = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[i], &gEfiDriverBindingProtocolGuid, (VOID **)&Db)) || (Db == NULL)) {
+      continue;
+    }
+
+    if (DbyLoadedImageHasFvGuid (Db->ImageHandle, FileGuid) ||
+        DbyLoadedImageHasFvGuid (Db->DriverBindingHandle, FileGuid)) {
+      FreePool (Handles);
+      return Db;
+    }
+  }
+
+  FreePool (Handles);
+  return NULL;
+}
+
+/**
+  先按 GUID 找已 dispatch 的 DriverBinding；找不到时再从 FV 里
+  LoadImage + StartImage 那个驱动文件（正常 DXE dispatch 应该已做过；
+  这里兜底「驱动在 FV 但没被 dispatch」的情况）。
+**/
+STATIC
+EFI_DRIVER_BINDING_PROTOCOL *
+DbyFindOrLoadDriverBinding (
+  IN CONST EFI_GUID  *FileGuid
+  )
+{
+  EFI_DRIVER_BINDING_PROTOCOL       *Db;
+  EFI_HANDLE                        *Fvs;
+  UINTN                             N;
+  UINTN                             i;
+  EFI_FIRMWARE_VOLUME2_PROTOCOL     *Fv;
+  EFI_STATUS                        Status;
+  UINTN                             Size;
+  EFI_FV_FILETYPE                   Type;
+  EFI_FV_FILE_ATTRIBUTES            Attr;
+  UINT32                            Auth;
+  MEDIA_FW_VOL_FILEPATH_DEVICE_PATH Node;
+  EFI_DEVICE_PATH_PROTOCOL          *Dp;
+  EFI_HANDLE                        ImageHandle;
+  UINTN                             ExitSize;
+  CHAR16                            *ExitData;
+
+  Db = DbyFindDriverBindingByGuid (FileGuid);
+  if (Db != NULL) {
+    return Db;
+  }
+
+  Fvs = NULL;
+  N   = 0;
+  if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiFirmwareVolume2ProtocolGuid, NULL, &N, &Fvs)) ||
+      (Fvs == NULL)) {
+    return NULL;
+  }
+
+  for (i = 0; i < N; i++) {
+    Fv = NULL;
+    if (EFI_ERROR (gBS->HandleProtocol (Fvs[i], &gEfiFirmwareVolume2ProtocolGuid, (VOID **)&Fv)) || (Fv == NULL)) {
+      continue;
+    }
+
+    Status = Fv->ReadFile (Fv, (EFI_GUID *)FileGuid, NULL, &Size, &Type, &Attr, &Auth);
+    if (EFI_ERROR (Status)) {
+      continue;
+    }
+
+    if (DevicePathFromHandle (Fvs[i]) == NULL) {
+      break;
+    }
+
+    ZeroMem (&Node, sizeof (Node));
+    EfiInitializeFwVolDevicepathNode (&Node, (EFI_GUID *)FileGuid);
+    Dp = AppendDevicePathNode (DevicePathFromHandle (Fvs[i]), (EFI_DEVICE_PATH_PROTOCOL *)&Node);
+    if (Dp == NULL) {
+      break;
+    }
+
+    ImageHandle = NULL;
+    Status      = gBS->LoadImage (FALSE, gImageHandle, Dp, NULL, 0, &ImageHandle);
+    FreePool (Dp);
+    if (!EFI_ERROR (Status)) {
+      ExitSize = 0;
+      ExitData = NULL;
+      Status   = gBS->StartImage (ImageHandle, &ExitSize, &ExitData);
+      if (ExitData != NULL) {
+        FreePool (ExitData);
+      }
+    }
+
+    break;
+  }
+
+  if (Fvs != NULL) {
+    FreePool (Fvs);
+  }
+
+  return DbyFindDriverBindingByGuid (FileGuid);
+}
+
+STATIC
+BOOLEAN
+DbyDirectStartByGuid (
+  IN  CONST EFI_GUID  *FileGuid,
+  IN  EFI_HANDLE      Controller,
+  OUT EFI_STATUS      *Sup,
+  OUT EFI_STATUS      *Started
+  )
+{
+  EFI_DRIVER_BINDING_PROTOCOL  *Db;
+
+  *Sup     = EFI_NOT_STARTED;
+  *Started = EFI_NOT_STARTED;
+  Db       = DbyFindOrLoadDriverBinding (FileGuid);
+  if (Db == NULL) {
+    return FALSE;
+  }
+
+  *Sup = Db->Supported (Db, Controller, NULL);
+  if (!EFI_ERROR (*Sup)) {
+    *Started = Db->Start (Db, Controller, NULL);
+  }
+
+  return TRUE;
 }
 
 STATIC
@@ -1564,6 +1776,144 @@ DbyW09ClockProbe (
   }
 
   //
+  // ⑩b ComponentName / ComponentName2 被 SiliciumPkg.dsc.inc 的
+  //     PcdComponentNameDisable/PcdComponentName2Disable 置 TRUE 后根本没装，
+  //     按驱动名找不到任何 DriverBinding（r3 摘要里 NonDiscDxe=NOT LOADED /
+  //     9b NOT RUN 就是这个假阴性）。
+  //     改为按 FV 文件 GUID（EFI_LOADED_IMAGE_PROTOCOL.FilePath）认驱动：
+  //       71FD84CD = NonDiscoverablePciDeviceDxe
+  //       8E325979 = SdMmcPciHcDxe
+  //       430AC2F7 = SdDxe
+  //     依次 Supported→Start；若 DriverBinding 不在数据库里，再从 FV
+  //     LoadImage+StartImage 把它拉起来。最后 Connect 可移动 BlockIo 手柄，
+  //     把 PartitionDxe / Fat 也绑上；紧接着 CollectBootItems() 扫文件系统。
+  //
+  CKSAY (L"  [ck] 10b.direct start by FV file GUID (names disabled by PCD)\r\n");
+  {
+    EFI_HANDLE            *Hdls;
+    UINTN                 HN;
+    EFI_HANDLE            SdHandle;
+    EFI_STATUS            Sup;
+    EFI_STATUS            Started;
+    EFI_STATUS            S2;
+    EFI_PCI_IO_PROTOCOL   *PciIo;
+    UINT32                Cc;
+    UINT16                Cv;
+    UINTN                 Pass;
+    EFI_HANDLE            *Bhs;
+    UINTN                 BN;
+    UINTN                 Bi;
+    EFI_BLOCK_IO_PROTOCOL *Bio;
+
+    Hdls = NULL;
+    HN   = 0;
+    if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &HN, &Hdls)) ||
+        (Hdls == NULL) || (HN == 0)) {
+      CKSAY (L"  [ck]    no NonDisc device handle\r\n");
+      mSdGuidDone = TRUE;
+    } else {
+      SdHandle = Hdls[0];
+      FreePool (Hdls);
+
+      PciIo = NULL;
+      S2    = gBS->HandleProtocol (SdHandle, &gEfiPciIoProtocolGuid, (VOID **)&PciIo);
+      mSd9bPciBefore = S2;
+      mSd9bPciAfter  = S2;
+      CKSAY (L"  [ck]    PciIo before direct-start: %r\r\n", S2);
+
+      if (DbyDirectStartByGuid (&mDbyNonDiscFileGuid, SdHandle, &Sup, &Started)) {
+        mSdNonDiscFound = TRUE;
+        mSd9bRan        = TRUE;
+        mSd9bSupported  = Sup;
+        mSd9bStart      = Started;
+        CKSAY (L"  [ck]    NonDisc GUID: Supported=%r Start=%r\r\n", Sup, Started);
+      } else {
+        CKSAY (L"  [ck]    NonDisc GUID: driver image/DriverBinding NOT FOUND\r\n");
+      }
+
+      //
+      // NonDisc 的 Initialize 指纹回调在 PciIo 首次 Attributes(Enable) 时触发。
+      // 这一步顺便验证 PciIo 是真的装上了；返回错误不会让 Start 失败。
+      //
+      PciIo = NULL;
+      S2    = gBS->HandleProtocol (SdHandle, &gEfiPciIoProtocolGuid, (VOID **)&PciIo);
+      mSd9bPciAfter = S2;
+      if (!EFI_ERROR (S2) && (PciIo != NULL)) {
+        mSd9bAttr = PciIo->Attributes (PciIo, EfiPciIoAttributeOperationEnable, EFI_PCI_DEVICE_ENABLE, NULL);
+        Cc        = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CAPABILITIES));
+        Cv        = (UINT16)MmioRead16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_VERSION));
+        mSd9bCaps = Cc;
+        mSd9bVer  = Cv;
+        CKSAY (L"  [ck]    PciIo after: PRESENT Attributes->%r caps=0x%08x ver=0x%04x\r\n",
+               mSd9bAttr, Cc, (UINT32)Cv);
+      } else {
+        CKSAY (L"  [ck]    PciIo after direct-start: MISSING (%r)\r\n", S2);
+      }
+
+      //
+      // SdMmcPciHcDxe：必须在 PciIo 存在后调用；它的 Start 会安装
+      // gEfiSdMmcPassThruProtocolGuid，随后 SdDxe 才能 Supported 成功。
+      //
+      if (DbyDirectStartByGuid (&mDbySdMmcFileGuid, SdHandle, &Sup, &Started)) {
+        mSdMmcFound = TRUE;
+        mSdMmcSup   = Sup;
+        mSdMmcStart = Started;
+        CKSAY (L"  [ck]    SdMmc GUID: Supported=%r Start=%r\r\n", Sup, Started);
+      } else {
+        CKSAY (L"  [ck]    SdMmc GUID: driver image/DriverBinding NOT FOUND\r\n");
+      }
+
+      //
+      // SdDxe：按 PassThru 绑定并产出 BlockIo / 子手柄。
+      //
+      if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, SdHandle, &Sup, &Started)) {
+        mSdDxeFound = TRUE;
+        mSdDxeSup   = Sup;
+        mSdDxeStart = Started;
+        CKSAY (L"  [ck]    SdDxe GUID: Supported=%r Start=%r\r\n", Sup, Started);
+      } else {
+        CKSAY (L"  [ck]    SdDxe GUID: driver image/DriverBinding NOT FOUND\r\n");
+      }
+
+      mSdGuidDone = TRUE;
+
+      //
+      // 先递归 Connect 一次控制器（standard BDS 语义），再把所有「可移动 + 有介质」
+      // 的 BlockIo 手柄连 3 遍：第 1 遍 PartitionDxe 绑整卡、第 2 遍 Fat 绑分区，
+      // 第 3 遍收尾。下一句 CollectBootItems() 的 SimpleFileSystem 扫描就能看到卡。
+      //
+      S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+      CKSAY (L"  [ck]    recursive ConnectController -> %r\r\n", S2);
+
+      for (Pass = 0; Pass < 3; Pass++) {
+        Bhs = NULL;
+        BN  = 0;
+        if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiBlockIoProtocolGuid, NULL, &BN, &Bhs)) ||
+            (Bhs == NULL)) {
+          break;
+        }
+
+        for (Bi = 0; Bi < BN; Bi++) {
+          Bio = NULL;
+          if (EFI_ERROR (gBS->HandleProtocol (Bhs[Bi], &gEfiBlockIoProtocolGuid, (VOID **)&Bio)) ||
+              (Bio == NULL) || (Bio->Media == NULL)) {
+            continue;
+          }
+
+          if (!Bio->Media->MediaPresent || !Bio->Media->RemovableMedia) {
+            continue;
+          }
+
+          S2 = gBS->ConnectController (Bhs[Bi], NULL, NULL, TRUE);
+          CKSAY (L"  [ck]    pass%d blockio%02d connect -> %r\r\n", (UINT32)Pass, (UINT32)Bi, S2);
+        }
+
+        FreePool (Bhs);
+      }
+    }
+  }
+
+  //
   // ⑪ 把系统里每个 DriverBinding 的驱动名打出来。
   //
   //   为什么需要这一步：connect 返回 EFI_NOT_FOUND 只说明"没有任何 DriverBinding
@@ -1713,8 +2063,22 @@ DbyW09AppendSdSummary (
   UnicodeSPrint (
     Line,
     sizeof (Line),
-    L"  [sd] NonDiscDxe=%s\r\n",
+    L"  [sd] NonDiscDxe(GUID)=%s\r\n",
     mSdNonDiscFound ? L"LOADED" : L"NOT LOADED"
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] GUIDpath=%s SdMmc found=%s Sup=%r Start=%r | SdDxe found=%s Sup=%r Start=%r\r\n",
+    mSdGuidDone ? L"YES" : L"NO",
+    mSdMmcFound ? L"YES" : L"NO",
+    mSdMmcSup,
+    mSdMmcStart,
+    mSdDxeFound ? L"YES" : L"NO",
+    mSdDxeSup,
+    mSdDxeStart
     );
   DbyDiagAppend (Line);
 
