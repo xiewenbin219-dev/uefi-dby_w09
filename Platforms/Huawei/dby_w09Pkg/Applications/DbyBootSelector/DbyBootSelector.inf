@@ -53,6 +53,7 @@
   gEfiComponentName2ProtocolGuid
   gEdkiiNonDiscoverableDeviceProtocolGuid
   gEfiSdMmcPassThruProtocolGuid
+  gEfiCpuArchProtocolGuid
 
 [Guids]
   gEfiGlobalVariableGuid
@@ -61,3 +62,4 @@
   # 诊断用：读卷标 / 容量
   #
   gEfiFileSystemInfoGuid
+  gEdkiiNonDiscoverableSdhciDeviceGuid

@@ -58,6 +58,8 @@
 #include <Protocol/NonDiscoverableDevice.h>    /* gEdkiiNonDiscoverableDeviceProtocolGuid */
 #include <Protocol/SdMmcPassThru.h>            /* gEfiSdMmcPassThruProtocolGuid */
 #include <Guid/GlobalVariable.h>
+#include <Guid/NonDiscoverableDevice.h>       /* gEdkiiNonDiscoverableSdhciDeviceGuid */
+#include <Protocol/Cpu.h>                     /* gEfiCpuArchProtocolGuid */
 
 /* ---------------- 硬上限 ---------------- */
 #define MAX_ITEMS        24
@@ -754,6 +756,20 @@ STATIC EFI_STATUS  mSd9bAttr      = EFI_NOT_STARTED;
 STATIC UINT32      mSd9bCaps      = 0xDEADBEEF;
 STATIC UINT32      mSd9bVer       = 0xDEAD;
 
+//
+// 9 段现场（App 运行后）的状态，也要进摘要 —— 否则 9 段那些 CKSAY
+// 会被 DrawMenu() 的 ClearScreen 擦掉，只剩「connect=Not Found」无法判因。
+//
+STATIC UINTN       mSdNonDiscHandles = 0;
+STATIC BOOLEAN     mSdDevPathOk      = FALSE;
+STATIC BOOLEAN     mSdPciBefore9     = FALSE;
+STATIC EFI_STATUS  mSdConn9          = EFI_NOT_STARTED;
+STATIC BOOLEAN     mSdPciAfter9      = FALSE;
+STATIC BOOLEAN     mSdTypeSdhci      = FALSE;
+STATIC UINTN       mSdDriverBindings = 0;
+STATIC BOOLEAN     mSdCpuArch        = FALSE;
+STATIC EFI_STATUS  mSdOpenByDriver   = EFI_NOT_STARTED;
+
 #ifndef DBY_APP_SDCC_BASE
 #define DBY_APP_SDCC_BASE        0x08804000ULL
 #endif
@@ -828,6 +844,33 @@ DbySdDeviceInitialize (
   }
 
   return EFI_SUCCESS;
+}
+
+/**
+  取驱动名：EDK2 的 ComponentName2 支持语言常见是 "en"/"eng;en"，
+  直接要 "en-US" 会拿到 EFI_UNSUPPORTED（IsLanguageSupported 是精确匹配，
+  不会把 "en" 当成 "en-US" 的前缀）。三个都试，命中任意一个即可。
+**/
+STATIC
+EFI_STATUS
+DbyGetDriverName2 (
+  IN  EFI_COMPONENT_NAME2_PROTOCOL  *Cn,
+  OUT CHAR16                       **Name
+  )
+{
+  EFI_STATUS  St;
+
+  *Name = NULL;
+  St    = Cn->GetDriverName (Cn, "en", Name);
+  if (EFI_ERROR (St) || (*Name == NULL)) {
+    St = Cn->GetDriverName (Cn, "en-US", Name);
+  }
+
+  if (EFI_ERROR (St) || (*Name == NULL)) {
+    St = Cn->GetDriverName (Cn, "eng", Name);
+  }
+
+  return St;
 }
 
 STATIC
@@ -1036,22 +1079,40 @@ DbyW09ClockProbe (
                       &Devs
                       );
     CKSAY (L"  [ck]   NonDisc handles = %d (status %r)\r\n", (UINT32)DevCount, Status);
+    mSdNonDiscHandles = DevCount;
+
+    Prot   = NULL;
+    Status = gBS->LocateProtocol (&gEfiCpuArchProtocolGuid, NULL, &Prot);
+    mSdCpuArch = (BOOLEAN)!EFI_ERROR (Status);
+    CKSAY (L"  [ck]   CpuArch          : %s\r\n", mSdCpuArch ? L"PRESENT" : L"MISSING");
 
     for (i = 0; (Devs != NULL) && (i < DevCount) && (i < 4); i++) {
       Prot   = NULL;
       Status = gBS->HandleProtocol (Devs[i], &gEfiDevicePathProtocolGuid, &Prot);
       CKSAY (L"  [ck]     h%d DevicePath : %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+      if (i == 0) {
+        mSdDevPathOk = (BOOLEAN)!EFI_ERROR (Status);
+      }
 
       Prot   = NULL;
       Status = gBS->HandleProtocol (Devs[i], &gEfiPciIoProtocolGuid, &Prot);
       CKSAY (L"  [ck]     h%d PciIo      : %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+      if (i == 0) {
+        mSdPciBefore9 = (BOOLEAN)!EFI_ERROR (Status);
+      }
 
       Status = gBS->ConnectController (Devs[i], NULL, NULL, TRUE);
       CKSAY (L"  [ck]     h%d Connect    : %r\r\n", (UINT32)i, Status);
+      if (i == 0) {
+        mSdConn9 = Status;
+      }
 
       Prot   = NULL;
       Status = gBS->HandleProtocol (Devs[i], &gEfiPciIoProtocolGuid, &Prot);
       CKSAY (L"  [ck]     h%d PciIo after: %s\r\n", (UINT32)i, EFI_ERROR (Status) ? L"NO" : L"YES");
+      if (i == 0) {
+        mSdPciAfter9 = (BOOLEAN)!EFI_ERROR (Status);
+      }
 
       //
       // 直接复现 NonDiscoverablePciDeviceDxe::Supported() 的第一步。
@@ -1068,8 +1129,11 @@ DbyW09ClockProbe (
                       gImageHandle,
                       Devs[i],
                       EFI_OPEN_PROTOCOL_BY_DRIVER
-                      );
+      );
       CKSAY (L"  [ck]     h%d OpenByDriver: %r\r\n", (UINT32)i, Status);
+      if (i == 0) {
+        mSdOpenByDriver = Status;
+      }
       if (!EFI_ERROR (Status)) {
         gBS->CloseProtocol (
                Devs[i],
@@ -1085,6 +1149,9 @@ DbyW09ClockProbe (
       //
       Dev = NULL;
       if (!EFI_ERROR (gBS->HandleProtocol (Devs[i], &gEdkiiNonDiscoverableDeviceProtocolGuid, (VOID **)&Dev)) && (Dev != NULL)) {
+        if (i == 0) {
+          mSdTypeSdhci = CompareGuid (Dev->Type, &gEdkiiNonDiscoverableSdhciDeviceGuid);
+        }
         Desc = Dev->Resources;
         if (Desc != NULL) {
           UINTN ri;
@@ -1188,7 +1255,7 @@ DbyW09ClockProbe (
             continue;
           }
 
-          if (EFI_ERROR (B2C->GetDriverName (B2C, "en-US", &B2M)) || (B2M == NULL)) {
+          if (EFI_ERROR (DbyGetDriverName2 (B2C, &B2M)) || (B2M == NULL)) {
             continue;
           }
 
@@ -1474,6 +1541,7 @@ DbyW09ClockProbe (
                 &DH
                 );
     CKSAY (L"  [ck]    total=%d (%r)\r\n", (UINT32)DN, S3);
+    mSdDriverBindings = DN;
 
     for (k = 0; (DH != NULL) && (k < DN) && (k < 40); k++) {
       D2 = NULL;
@@ -1488,7 +1556,7 @@ DbyW09ClockProbe (
         continue;
       }
 
-      if (EFI_ERROR (Cn->GetDriverName (Cn, "en-US", &Nm)) || (Nm == NULL)) {
+      if (EFI_ERROR (DbyGetDriverName2 (Cn, &Nm)) || (Nm == NULL)) {
         CKSAY (L"  [ck]    %d. (unnamed) ver=%d\r\n", (UINT32)k, (UINT32)D2->Version);
         continue;
       }
@@ -1596,6 +1664,29 @@ DbyW09AppendSdSummary (
     sizeof (Line),
     L"  [sd] NonDiscDxe=%s\r\n",
     mSdNonDiscFound ? L"LOADED" : L"NOT LOADED"
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] NonDiscHandles=%d DevPath=%s TypeSdhci=%s CpuArch=%s DrvBindings=%d\r\n",
+    (UINT32)mSdNonDiscHandles,
+    mSdDevPathOk ? L"YES" : L"NO",
+    mSdTypeSdhci ? L"YES" : L"NO",
+    mSdCpuArch ? L"YES" : L"NO",
+    (UINT32)mSdDriverBindings
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] h0 PciIoBefore=%s Conn9=%r PciIoAfter=%s OpenDrv=%r\r\n",
+    mSdPciBefore9 ? L"YES" : L"NO",
+    mSdConn9,
+    mSdPciAfter9 ? L"YES" : L"NO",
+    mSdOpenByDriver
     );
   DbyDiagAppend (Line);
 
