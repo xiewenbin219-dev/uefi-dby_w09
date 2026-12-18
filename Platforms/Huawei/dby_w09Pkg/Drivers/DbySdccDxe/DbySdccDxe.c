@@ -118,6 +118,27 @@
 #define SDHCI_SLOT_INT_STATUS  0xFC
 #define SDHCI_VERSION          0xFE
 
+/*
+ * Qualcomm SDCC vendor registers (跟 U-Boot drivers/mmc/host/msm_sdhci.c
+ * 与 Linux sdhci-msm.c 对齐)：
+ *   - 0x20C CORE_VENDOR_SPEC: 上电复位值 0xA9C
+ *   - 0x21C CORE_VENDOR_SPEC_CAPABILITIES0:
+ *       U-Boot/Linux 都写 (CAPABILITIES | SDHCI_CAN_VDD_300 | SDHCI_CAN_DO_8BIT)
+ *       实测 CAPABILITIES = 0x3029c8b2：3.3V/3.0V/1.8V 与 8-bit 全都是 0，
+ *       EDK2 SdMmcHcInitPowerVoltage() 会 ASSERT(FALSE) 直接失败。
+ *   - 0x200 CORE_DLL_CONFIG: <=100MHz 时 DLL 必须关闭（置 RST/PDN）。
+ */
+#define SDHCI_VENDOR_SPEC        0x20C
+#define SDHCI_VENDOR_CAPS0       0x21C
+#define SDHCI_CORE_DLL_CONFIG    0x200
+#define SDCC2_VENDOR_SPEC_POR    0x00000A9C
+#define SDHCI_CAN_DO_8BIT        BIT18
+#define SDHCI_CAN_VDD_330        BIT24
+#define SDHCI_CAN_VDD_300        BIT25
+#define SDHCI_CAN_VDD_180        BIT26
+#define SDHCI_DLL_PDN            BIT29
+#define SDHCI_DLL_RST            BIT30
+
 #define SDHCI_CARD_INSERTED    BIT16       /* PRESENT_STATE bit16 */
 #define SDHCI_POWER_ON         BIT0        /* POWER_CONTROL */
 
@@ -182,10 +203,12 @@ DbySdccSetDiag (
     drivers/clk/qcom/gcc-sm8250.c    SDCC2 时钟组在 GCC 偏移 0x114000
     drivers/clk/qcom/clk-branch.c    CBCR: bit0=CLK_EN, bit31=CLK_OFF（只读状态）
 
-  ★ 本版**故意不动** RCG 频率寄存器（0x11400C/0x114010）和 BCR 复位（0x114000）：
-    频率编码必须确认语义后才能改，改错频率会直接破坏 SD 时序；
-    BCR 会清掉整个块的所有 SDHCI 配置。先只开闸门，看 CAPABILITIES 能不能
-    读出合理值，再决定频率要不要改。
+  ★ 本版按 U-Boot/Linux msm_sdhci 的顺序把 core 固定到 50MHz（GPLL0_MAIN/12），
+    以对齐 DbySdMmcOverrideCapability() 声明的 BaseClkFreq=50MHz（硬件
+    CAPABILITIES.BaseClkFreq 报 200MHz，不覆盖会让 EDK2 分频差 4 倍）。
+    DBY-W09 的 U-Boot/Linux DT 没有 "resets" 属性，两者的 GCC 块复位都是
+    optional 实际不执行，故这里也不做 BCR 复位。
+    Vendor 寄存器（0x20C/0x21C/0x200）见 DbySdccVendorInit()。
 **/
 /* ---------------- SD/MMC override：关掉卡检测 ---------------- */
 
@@ -232,9 +255,27 @@ DbySdMmcOverrideCapability (
 
   //
   // SlotType 占 bit 30:31。0=Removable 1=Embedded 2=Shared。
-  // 只改这两位，其余能力位原样保留。
+  // 这块板卡检测走 GPIO77，SDHCI 内建 PRESENT_STATE bit16 恒 0，
+  // 必须改成 Embedded 才能让 SdMmcPciHcDxe 跳过内建卡检测。
   //
   *Cap = (*Cap & ~(0x3ULL << 30)) | (1ULL << 30);
+
+  //
+  // 与 U-Boot/Linux 的 msm_sdhci 对齐：
+  //   实测 CAPABILITIES=0x3029c8b2，Voltage33/30/18 与 8-bit 全为 0；
+  //   Linux/U-Boot 会把 SDHCI_CAN_VDD_300 | SDHCI_CAN_DO_8BIT 写进
+  //   0x21C CORE_VENDOR_SPEC_CAPABILITIES0，硬件 CAP 却不一定回显。
+  //   EDK2 只看 Capability 结构体，故在这里直接置位：
+  //     - Voltage30=1（选用 3.0V；PowerControl=0x0C|ON，匹配 2.96V 供电）
+  //     - BusWidth8=1（U-Boot 同款；SD 实际仍用 4-bit）
+  //     - BaseClkFreq=50：本驱动把 GCC RCG 固定到 50MHz，EDK2 用这个值
+  //       算 SDHCI 内部分频；不覆盖的话它会拿硬件里的 200MHz 去算，差 4 倍。
+  //
+  *Cap &= ~(SDHCI_CAN_VDD_330 | SDHCI_CAN_VDD_180 | (0xFFULL << 8));
+  *Cap |=  SDHCI_CAN_VDD_300 | SDHCI_CAN_DO_8BIT | (50ULL << 8);
+  if (BaseClkFreq != NULL) {
+    *BaseClkFreq = 50;
+  }
 
   return EFI_SUCCESS;
 }
@@ -340,6 +381,43 @@ DbySdccClockEnable (
   }
 
   return EFI_SUCCESS;
+}
+
+/**
+  U-Boot/Linux 的 msm_sdhci 在开时钟之后、初始化 SDHCI 核心之前会写：
+    - 0x20C CORE_VENDOR_SPEC ← 0xA9C（POR 值）
+    - 0x21C CORE_VENDOR_SPEC_CAPABILITIES0 ← CAPABILITIES | 3.0V | 8-bit
+    - <=100MHz 时 DLL 关闭：0x200 置 CORE_DLL_RST | CORE_DLL_PDN
+  我们的首版 DbySdccDxe 完全没做这三步；实测 CAPABILITIES=0x3029c8b2
+  里 Voltage33/30/18 与 BusWidth8 都是 0，EDK2 的 SdMmcHcInitPowerVoltage()
+  会直接 ASSERT(FALSE) 失败。这里只做硬件设置，真正的 Capability 覆盖见
+  DbySdMmcOverrideCapability()（EDK2 读的是它的副本）。
+**/
+STATIC
+VOID
+DbySdccVendorInit (
+  VOID
+  )
+{
+  UINTN   Base;
+  UINT32  Caps;
+  UINT32  Dll;
+
+  Base = (UINTN)DBY_SDCC_BASE;
+
+  MmioWrite32 (Base + SDHCI_VENDOR_SPEC, SDCC2_VENDOR_SPEC_POR);
+
+  Caps = MmioRead32 (Base + SDHCI_CAPABILITIES);
+  MmioWrite32 (
+    Base + SDHCI_VENDOR_CAPS0,
+    Caps | SDHCI_CAN_VDD_300 | SDHCI_CAN_DO_8BIT
+    );
+
+  Dll = MmioRead32 (Base + SDHCI_CORE_DLL_CONFIG);
+  MmioWrite32 (
+    Base + SDHCI_CORE_DLL_CONFIG,
+    Dll | SDHCI_DLL_RST | SDHCI_DLL_PDN
+    );
 }
 
 /**
@@ -450,6 +528,8 @@ DbySdccDxeEntryPoint (
   UINT32      RcgCfg;
   BOOLEAN     ClockOn;
   UINT8       FailStep;
+  UINT32      CapsBefore;
+  UINT32      CapsAfter;
 
   Base = (UINTN)DBY_SDCC_BASE;
   Size = (UINTN)DBY_SDCC_SIZE;
@@ -477,55 +557,74 @@ DbySdccDxeEntryPoint (
     );
   DbySdccSetDiag (Msg);
 
-  if (!ClockOn) {
-    //
-    // 时钟关着 —— 自己打开（App 层实测证明这四个寄存器在 DXE 早期就能写通）。
-    //
-    Status = DbySdccClockEnable (&FailStep);
-    if (EFI_ERROR (Status)) {
-      UnicodeSPrint (
-        Msg,
-        sizeof (Msg),
-        L"clock-enable FAILED %r at step=%d (1=RCG UPDATE 2=iface 3=core)",
-        Status,
-        (UINT32)FailStep
-        );
-      DbySdccSetDiag (Msg);
-      return EFI_NOT_READY;
-    }
-
-    //
-    // 开完再读真实值 —— 不要拿预期值骗自己。
-    //
-    Bcr       = MmioRead32 (GCC_SDCC2_BCR);
-    CoreCbcr  = MmioRead32 (GCC_SDCC2_CBCR_CORE);
-    IfaceCbcr = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
-    RcgCfg    = MmioRead32 (GCC_SDCC2_RCG_CFG);
-
-    ClockOn = (BOOLEAN)(((IfaceCbcr & CBCR_CLK_EN) != 0) && ((IfaceCbcr & CBCR_CLK_OFF) == 0));
-
+  //
+  // U-Boot msm_sdhci probe：开时钟（核心 50MHz；DBY DT 无 resets 属性、
+  // 其 optional 的 BCR 复位实际跳过）→ 写 CORE_VENDOR_SPEC/CAPABILITIES0 → 关 DLL。
+  // 不论首读时 iface 闸门是否已开，都重设频率：
+  //   EDK2 SdMmc 用我们 override 后声明的 50MHz BaseClkFreq 算分频，
+  //   如果实际时钟是 ABL 留下的别值，分频结果就不对。
+  //
+  Status = DbySdccClockEnable (&FailStep);
+  if (EFI_ERROR (Status)) {
     UnicodeSPrint (
       Msg,
       sizeof (Msg),
-      L"clock-on: bcr=0x%08x core=0x%08x iface=0x%08x rcg=0x%08x => %s",
-      Bcr,
-      CoreCbcr,
-      IfaceCbcr,
-      RcgCfg,
-      ClockOn ? L"ON" : L"STILL-OFF"
+      L"clock-enable FAILED %r at step=%d (1=RCG UPDATE 2=iface 3=core)",
+      Status,
+      (UINT32)FailStep
       );
     DbySdccSetDiag (Msg);
+    return EFI_NOT_READY;
+  }
 
-    if (!ClockOn) {
-      DbySdccSetDiag (L"iface 置位后仍报 CLK_OFF -> 不注册（读 SDCC 会 NOC）");
-      return EFI_NOT_READY;
-    }
+  //
+  // 开完再读真实值 —— 不要拿预期值骗自己。
+  //
+  Bcr       = MmioRead32 (GCC_SDCC2_BCR);
+  CoreCbcr  = MmioRead32 (GCC_SDCC2_CBCR_CORE);
+  IfaceCbcr = MmioRead32 (GCC_SDCC2_CBCR_IFACE);
+  RcgCfg    = MmioRead32 (GCC_SDCC2_RCG_CFG);
+
+  ClockOn = (BOOLEAN)(((IfaceCbcr & CBCR_CLK_EN) != 0) && ((IfaceCbcr & CBCR_CLK_OFF) == 0));
+
+  UnicodeSPrint (
+    Msg,
+    sizeof (Msg),
+    L"clock-on: bcr=0x%08x core=0x%08x iface=0x%08x rcg=0x%08x => %s",
+    Bcr,
+    CoreCbcr,
+    IfaceCbcr,
+    RcgCfg,
+    ClockOn ? L"ON" : L"STILL-OFF"
+    );
+  DbySdccSetDiag (Msg);
+
+  if (!ClockOn) {
+    DbySdccSetDiag (L"iface 置位后仍报 CLK_OFF -> 不注册（读 SDCC 会 NOC）");
+    return EFI_NOT_READY;
   }
 
   if (Size == 0) {
     DbySdccSetDiag (L"DbySdccDxe: DBY_SDCC_SIZE is zero");
     return EFI_INVALID_PARAMETER;
   }
+
+  //
+  // U-Boot/Linux 的 SDCC vendor 初始化（0x20C=0xA9C、0x21C=caps|3.0V|8bit、
+  // DLL rst/pdn）。capsAfter 用来确认 0x21C 之后 CAPABILITIES 是否回显；
+  // 真正的 Capability 覆盖在 DbySdMmcOverrideCapability() 里做。
+  //
+  CapsBefore = MmioRead32 (Base + SDHCI_CAPABILITIES);
+  DbySdccVendorInit ();
+  CapsAfter  = MmioRead32 (Base + SDHCI_CAPABILITIES);
+  UnicodeSPrint (
+    Msg,
+    sizeof (Msg),
+    L"uboot-init: caps=0x%08x afterVendor=0x%08x",
+    CapsBefore,
+    CapsAfter
+    );
+  DbySdccSetDiag (Msg);
 
   //
   // ★ 必须先装 override，再注册设备 —— 顺序不能反。

@@ -769,6 +769,11 @@ STATIC BOOLEAN     mSdTypeSdhci      = FALSE;
 STATIC UINTN       mSdDriverBindings = 0;
 STATIC BOOLEAN     mSdCpuArch        = FALSE;
 STATIC EFI_STATUS  mSdOpenByDriver   = EFI_NOT_STARTED;
+STATIC UINT32      mSdCaps           = 0;
+STATIC UINT32      mSdVer            = 0;
+STATIC UINT32      mSdPresent        = 0;
+STATIC BOOLEAN     mSdClkStable      = FALSE;
+STATIC UINT16      mSdClkCtrl        = 0;
 
 #ifndef DBY_APP_SDCC_BASE
 #define DBY_APP_SDCC_BASE        0x08804000ULL
@@ -802,6 +807,19 @@ DbySdOverrideCapability (
 
   Cap  = (UINT64 *)Capability;
   *Cap = (*Cap & ~(0x3ULL << 30)) | (1ULL << 30);
+
+  //
+  // 与 U-Boot/Linux msm_sdhci 对齐（硬件 CAP=0x3029c8b2，电压/8bit 全 0）：
+  //   bit25 Voltage30=1（EDK2 选 3.0V，PowerControl=0x0C|ON）
+  //   bit18 BusWidth8=1（U-Boot 的 SDHCI_CAN_DO_8BIT；SD 仍只用 4-bit）
+  //   BaseClkFreq=50MHz：DbySdccDxe 把 GCC RCG 固定到 50MHz；
+  //   不覆盖的话 EDK2 会用硬件 CAP 里的 200MHz 算分频（差 4 倍）。
+  //
+  *Cap &= ~((1ULL << 24) | (1ULL << 26) | (0xFFULL << 8));
+  *Cap |=  (1ULL << 25) | (1ULL << 18) | (50ULL << 8);
+  if (BaseClkFreq != NULL) {
+    *BaseClkFreq = 50;
+  }
 
   return EFI_SUCCESS;
 }
@@ -893,6 +911,7 @@ DbyW09ClockProbe (
   UINT32  CardDetCtl;
   UINT32  CardDetIo;
   UINT32  SdPinCtl;
+  UINT16  ClkCtrl;
   UINTN   Spin;
 
   #define CKSAY(...)                                       \
@@ -1016,6 +1035,38 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck]   version=0x%04x\r\n", Ver & 0xFFFF);
   Present = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE));
   CKSAY (L"  [ck]   present=0x%08x card=%d\r\n", Present, (UINT32)((Present >> 16) & 1));
+  mSdCaps    = Caps;
+  mSdVer     = Ver;
+  mSdPresent = Present;
+
+  //
+  // ⑥b 内部时钟稳定位自检（U-Boot sdhci_set_clock / EDK2 SdMmcHcClockSupply
+  //     都是写完 CLOCK_CONTROL.bit0 后等 bit1 Internal Clock Stable）。
+  //     如果 GCC RCG 的父 PLL（GPLL0_MAIN）没跑，这里 bit1 永远不会置起 ——
+  //     这比看 rcg=0x117 更能证明「SD 时钟真的在打」。
+  //     50MHz 源 + divisor=63 (0x3F00) → 396.8kHz，给 SdMmc 之前先自测一次；
+  //     随后 SdMmc 的 SdMmcHcClockSupply 会自己 stop+重设，不影响。
+  //
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + 0x2C), 0);
+  ClkCtrl = (UINT16)((0x3F << 8) | BIT0);
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + 0x2C), ClkCtrl);
+  for (Spin = 0; Spin < CK_SPIN_MAX; Spin++) {
+    ClkCtrl = MmioRead16 ((UINTN)(DBY_SDHCI_BASE + 0x2C));
+    if ((ClkCtrl & BIT1) != 0) {
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  mSdClkCtrl   = ClkCtrl;
+  mSdClkStable = (BOOLEAN)((ClkCtrl & BIT1) != 0);
+  CKSAY (
+    L"  [ck]   clock-stable=%s clkctrl=0x%04x spin=%d\r\n",
+    mSdClkStable ? L"YES" : L"NO",
+    (UINT32)ClkCtrl,
+    (UINT32)Spin
+    );
 
   //
   // ⑦ 卡检测通道：只读，不写任何一位（先量现状，免得把引脚配错）。
@@ -1687,6 +1738,18 @@ DbyW09AppendSdSummary (
     mSdConn9,
     mSdPciAfter9 ? L"YES" : L"NO",
     mSdOpenByDriver
+  );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] caps=0x%08x ver=0x%04x present=0x%08x clkStable=%s clkCtrl=0x%04x\r\n",
+    mSdCaps,
+    mSdVer,
+    mSdPresent,
+    mSdClkStable ? L"YES" : L"NO",
+    (UINT32)mSdClkCtrl
     );
   DbyDiagAppend (Line);
 
