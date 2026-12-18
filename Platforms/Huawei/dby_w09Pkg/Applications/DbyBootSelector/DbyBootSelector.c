@@ -712,7 +712,15 @@ TotalItemCount (
 // #define DBY_GCC_GPLL0_ENABLE   0x00152018U   /* 禁用：DXE 早期未映射，读会 data abort */
 
 #define DBY_SDHCI_BASE            0x08804000U
+#define DBY_SDHCI_ARGUMENT        0x08
+#define DBY_SDHCI_TRANSFER_MODE   0x0C
+#define DBY_SDHCI_COMMAND         0x0E
+#define DBY_SDHCI_RESPONSE        0x10
 #define DBY_SDHCI_PRESENT_STATE   0x24
+#define DBY_SDHCI_POWER_CONTROL   0x29
+#define DBY_SDHCI_CLOCK_CONTROL   0x2C
+#define DBY_SDHCI_TIMEOUT_CONTROL 0x2E
+#define DBY_SDHCI_INT_STATUS      0x30
 #define DBY_SDHCI_CAPABILITIES    0x40
 #define DBY_SDHCI_VERSION         0xFE
 
@@ -734,6 +742,63 @@ TotalItemCount (
 #define DBY_TLMM_SDC2_CTL         0x0F9B7000U
 
 #define CK_SPIN_MAX               400
+
+/* SDC2 clk(14/6) cmd(11/3) data(9/0)：pull 两位、drive 三位，同 U-Boot pinctrl-qcom */
+#define DBY_SDC2_PINS_PULL_MASK   ((3U << 14) | (3U << 11) | (3U << 9))
+#define DBY_SDC2_PINS_DRV_MASK    ((7U << 6) | (7U << 3) | (7U << 0))
+#define DBY_SDC2_PINS_VALUE       ((7U << 6) | (3U << 11) | (4U << 3) | (3U << 9) | (4U << 0))
+
+/* Qualcomm PMIC Version / VREG（QcomPkg 的最小 ABI 定义） */
+#define DBY_PMIC_MODEL_PM8150L    0x1FU
+#define DBY_LDO6_ID               5U
+#define DBY_LDO9_ID               8U
+#define DBY_LDO_UV                2960000U
+#define DBY_LDO_MODE_NPM          4U
+
+typedef struct {
+  UINT32  PmicModel;
+  UINT32  PmicAllLayerRevision;
+  UINT32  PmicMetalRevision;
+  UINT32  SlaveCount;
+} DBY_PMIC_DEVICE_INFO;
+
+typedef EFI_STATUS (EFIAPI *DBY_PM_GET_PMIC_INFO)(UINT32, DBY_PMIC_DEVICE_INFO *);
+typedef EFI_STATUS (EFIAPI *DBY_PM_GET_PRIMARY_PMIC_INDEX)(UINT32 *);
+typedef EFI_STATUS (EFIAPI *DBY_PM_GET_PMIC_INFO_EXT)(UINT32, VOID *);
+
+typedef struct {
+  UINT64                         Revision;
+  DBY_PM_GET_PMIC_INFO           GetPmicInfo;
+  DBY_PM_GET_PRIMARY_PMIC_INDEX  GetPrimaryPmicIndex;
+  DBY_PM_GET_PMIC_INFO_EXT       GetPmicInfoExt;
+} DBY_PMIC_VERSION_PROTOCOL;
+
+typedef struct {
+  UINT32   PullDown;
+  UINT32   SwMode;
+  UINT32   PinCtrled;
+  UINT32   SwEnable;
+  BOOLEAN  VregOk;
+} DBY_PMIC_VREG_STATUS;
+
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_CONTROL)(UINT32, UINT32, BOOLEAN);
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_SET_LEVEL)(UINT32, UINT32, UINT32);
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_GET_LEVEL)(UINT32, UINT32, UINT32 *);
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_SET_PWR_MODE)(UINT32, UINT32, UINT32);
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_MULTIPHASE_CTRL)(UINT32, UINT32, UINT32);
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_GET_STATUS)(UINT32, UINT32, DBY_PMIC_VREG_STATUS *);
+typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_SET_LEVEL_UV)(UINT32, UINT32, UINT32);
+
+typedef struct {
+  UINT64                         Revision;
+  DBY_PM_VREG_CONTROL            VregControl;
+  DBY_PM_VREG_SET_LEVEL          VregSetLevel;
+  DBY_PM_VREG_GET_LEVEL          VregGetLevel;
+  DBY_PM_VREG_SET_PWR_MODE       VregSetPwrMode;
+  DBY_PM_VREG_MULTIPHASE_CTRL    VregMultiphaseCtrl;
+  DBY_PM_VREG_GET_STATUS         VregGetStatus;
+  DBY_PM_VREG_SET_LEVEL_UV       VregSetLevelUv;
+} DBY_PMIC_VREG_PROTOCOL;
 
 //
 // 屏幕只有固定行数，前面步骤一多就会把关键结果顶出可视区。
@@ -781,6 +846,31 @@ STATIC BOOLEAN     mSdDxeFound       = FALSE;
 STATIC EFI_STATUS  mSdDxeSup         = EFI_NOT_STARTED;
 STATIC EFI_STATUS  mSdDxeStart       = EFI_NOT_STARTED;
 STATIC BOOLEAN     mSdGuidDone       = FALSE;
+STATIC BOOLEAN     mSdPmicVerFound   = FALSE;
+STATIC BOOLEAN     mSdPmicVregFound  = FALSE;
+STATIC INT32       mSdPmicLIndex     = -1;
+STATIC UINT32      mSdPmicModels[4]  = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
+STATIC UINT32      mSdPinsBefore     = 0;
+STATIC UINT32      mSdPinsAfter      = 0;
+STATIC UINT32      mSdLdo6UvBefore   = 0xFFFFFFFF;
+STATIC UINT32      mSdLdo6UvAfter    = 0xFFFFFFFF;
+STATIC UINT32      mSdLdo6EnBefore   = 0xFFFFFFFF;
+STATIC UINT32      mSdLdo6EnAfter    = 0xFFFFFFFF;
+STATIC EFI_STATUS  mSdLdo6Set        = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdLdo6Mode       = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdLdo6Ctrl       = EFI_NOT_STARTED;
+STATIC UINT32      mSdLdo9UvBefore   = 0xFFFFFFFF;
+STATIC UINT32      mSdLdo9UvAfter    = 0xFFFFFFFF;
+STATIC UINT32      mSdLdo9EnBefore   = 0xFFFFFFFF;
+STATIC UINT32      mSdLdo9EnAfter    = 0xFFFFFFFF;
+STATIC EFI_STATUS  mSdLdo9Set        = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdLdo9Mode       = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdLdo9Ctrl       = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdRaw0Status     = EFI_NOT_STARTED;
+STATIC EFI_STATUS  mSdRaw8Status     = EFI_NOT_STARTED;
+STATIC UINT32      mSdRaw0Int        = 0;
+STATIC UINT32      mSdRaw8Int        = 0;
+STATIC UINT32      mSdRaw8Resp       = 0;
 
 #ifndef DBY_APP_SDCC_BASE
 #define DBY_APP_SDCC_BASE        0x08804000ULL
@@ -860,7 +950,7 @@ DbySdDeviceInitialize (
     return EFI_DEVICE_ERROR;
   }
 
-  if (((Ver >> 8) < 0x02) || ((Ver >> 8) > 0x05)) {
+  if (((Ver & 0xFF) < 0x02) || ((Ver & 0xFF) > 0x05)) {
     return EFI_DEVICE_ERROR;
   }
 
@@ -869,33 +959,6 @@ DbySdDeviceInitialize (
   }
 
   return EFI_SUCCESS;
-}
-
-/**
-  取驱动名：EDK2 的 ComponentName2 支持语言常见是 "en"/"eng;en"，
-  直接要 "en-US" 会拿到 EFI_UNSUPPORTED（IsLanguageSupported 是精确匹配，
-  不会把 "en" 当成 "en-US" 的前缀）。三个都试，命中任意一个即可。
-**/
-STATIC
-EFI_STATUS
-DbyGetDriverName2 (
-  IN  EFI_COMPONENT_NAME2_PROTOCOL  *Cn,
-  OUT CHAR16                       **Name
-  )
-{
-  EFI_STATUS  St;
-
-  *Name = NULL;
-  St    = Cn->GetDriverName (Cn, "en", Name);
-  if (EFI_ERROR (St) || (*Name == NULL)) {
-    St = Cn->GetDriverName (Cn, "en-US", Name);
-  }
-
-  if (EFI_ERROR (St) || (*Name == NULL)) {
-    St = Cn->GetDriverName (Cn, "eng", Name);
-  }
-
-  return St;
 }
 
 //
@@ -914,6 +977,12 @@ STATIC CONST EFI_GUID  mDbySdMmcFileGuid = {
 };
 STATIC CONST EFI_GUID  mDbySdDxeFileGuid = {
   0x430AC2F7, 0xEEC6, 0x4093, { 0x94, 0xF7, 0x9F, 0x82, 0x5A, 0x7C, 0x1C, 0x40 }
+};
+STATIC CONST EFI_GUID  mDbyPmicVersionGuid = {
+  0x4684800A, 0x2755, 0x4EDC, { 0xB4, 0x43, 0x7F, 0x8C, 0xEB, 0x32, 0x39, 0xD3 }
+};
+STATIC CONST EFI_GUID  mDbyPmicVregGuid = {
+  0x22D38D3D, 0xE8B6, 0x4F8F, { 0x9C, 0x26, 0xBC, 0xEB, 0x07, 0xD6, 0xCB, 0x68 }
 };
 
 /**
@@ -1101,6 +1170,236 @@ DbyDirectStartByGuid (
   }
 
   return TRUE;
+}
+
+STATIC
+VOID
+DbyW09PmicGetLdoState (
+  IN  DBY_PMIC_VREG_PROTOCOL  *Vreg,
+  IN  UINT32                  Idx,
+  IN  UINT32                  Ldo,
+  OUT UINT32                  *Uv,
+  OUT UINT32                  *En
+  )
+{
+  DBY_PMIC_VREG_STATUS  St;
+  UINT32                Volt;
+  EFI_STATUS            Status;
+
+  *Uv = 0xFFFFFFFF;
+  *En = 0xFFFFFFFF;
+  if (Vreg == NULL) {
+    return;
+  }
+
+  ZeroMem (&St, sizeof (St));
+  Status = Vreg->VregGetStatus (Idx, Ldo, &St);
+  if (!EFI_ERROR (Status)) {
+    *En = (UINT32)St.SwEnable;
+  }
+
+  Volt   = 0;
+  Status = Vreg->VregGetLevel (Idx, Ldo, &Volt);
+  if (!EFI_ERROR (Status)) {
+    *Uv = Volt;
+  }
+}
+
+/**
+  r4 之后硬件侧还差两件事：
+    1. SDC2 的 clk/cmd/data 特殊 pingroup 在 0x0F9B7000（NORTH+0xB7000）。
+       U-Boot DBY-W09 DT：clk bias-disable + drive 16；cmd/data bias-pull-up + drive 10。
+    2. PM8150L 的 LDO9(VMMC) / LDO6(VQMMC) 要 2.96V 且使能，mode 用 NPM/HPM。
+       通过 EFIPmicVersion 找 PM8150L 的 PmicDeviceIndex，再用 EFIPmicVreg 设置。
+**/
+STATIC
+VOID
+DbyW09PowerAndPins (
+  VOID
+  )
+{
+  UINT32                    Reg;
+  UINTN                     i;
+  UINT32                    Idx;
+  EFI_STATUS                Status;
+  DBY_PMIC_VERSION_PROTOCOL *Ver;
+  DBY_PMIC_VREG_PROTOCOL    *Vreg;
+  DBY_PMIC_DEVICE_INFO      Info;
+
+  //
+  // ① 引脚：只改 U-Boot DT 里用到的 pull/drive 字段，保留寄存器其他位。
+  //
+  mSdPinsBefore = MmioRead32 ((UINTN)DBY_TLMM_SDC2_CTL);
+  Reg = (mSdPinsBefore & ~(DBY_SDC2_PINS_PULL_MASK | DBY_SDC2_PINS_DRV_MASK)) | DBY_SDC2_PINS_VALUE;
+  MmioWrite32 ((UINTN)DBY_TLMM_SDC2_CTL, Reg);
+  mSdPinsAfter = MmioRead32 ((UINTN)DBY_TLMM_SDC2_CTL);
+
+  //
+  // ② PMIC：先确认 PmicDxe 的两个协议都在，再枚举找出 PM8150L 的 index。
+  //
+  Ver  = NULL;
+  Vreg = NULL;
+  Status = gBS->LocateProtocol ((EFI_GUID *)&mDbyPmicVersionGuid, NULL, (VOID **)&Ver);
+  mSdPmicVerFound = (BOOLEAN)(!EFI_ERROR (Status) && (Ver != NULL));
+  Status = gBS->LocateProtocol ((EFI_GUID *)&mDbyPmicVregGuid, NULL, (VOID **)&Vreg);
+  mSdPmicVregFound = (BOOLEAN)(!EFI_ERROR (Status) && (Vreg != NULL));
+
+  mSdPmicLIndex = -1;
+  for (i = 0; i < 8; i++) {
+    if (mSdPmicVerFound) {
+      ZeroMem (&Info, sizeof (Info));
+      Status = Ver->GetPmicInfo ((UINT32)i, &Info);
+      if (!EFI_ERROR (Status)) {
+        if (i < 4) {
+          mSdPmicModels[i] = Info.PmicModel;
+        }
+
+        if ((Info.PmicModel == DBY_PMIC_MODEL_PM8150L) && (mSdPmicLIndex < 0)) {
+          mSdPmicLIndex = (INT32)i;
+        }
+
+        continue;
+      }
+    }
+
+    if (i < 4) {
+      mSdPmicModels[i] = 0xFFFFFFFF;
+    }
+  }
+
+  if ((Vreg == NULL) || (mSdPmicLIndex < 0)) {
+    return;
+  }
+
+  Idx = (UINT32)mSdPmicLIndex;
+  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO6_ID, &mSdLdo6UvBefore, &mSdLdo6EnBefore);
+  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO9_ID, &mSdLdo9UvBefore, &mSdLdo9EnBefore);
+
+  mSdLdo6Set  = Vreg->VregSetLevelUv (Idx, DBY_LDO6_ID, DBY_LDO_UV);
+  mSdLdo6Mode = Vreg->VregSetPwrMode (Idx, DBY_LDO6_ID, DBY_LDO_MODE_NPM);
+  mSdLdo6Ctrl = Vreg->VregControl (Idx, DBY_LDO6_ID, TRUE);
+  mSdLdo9Set  = Vreg->VregSetLevelUv (Idx, DBY_LDO9_ID, DBY_LDO_UV);
+  mSdLdo9Mode = Vreg->VregSetPwrMode (Idx, DBY_LDO9_ID, DBY_LDO_MODE_NPM);
+  mSdLdo9Ctrl = Vreg->VregControl (Idx, DBY_LDO9_ID, TRUE);
+
+  gBS->Stall (20000);
+  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO6_ID, &mSdLdo6UvAfter, &mSdLdo6EnAfter);
+  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO9_ID, &mSdLdo9UvAfter, &mSdLdo9EnAfter);
+}
+
+STATIC
+EFI_STATUS
+DbyW09SdRawCmd (
+  IN  UINT8   CmdIndex,
+  IN  UINT32  Arg,
+  IN  UINT16  Flags,
+  OUT UINT32  *IntOut,
+  OUT UINT32  *RespOut
+  )
+{
+  UINT16      Cmd;
+  UINT32      Int;
+  UINTN       i;
+  EFI_STATUS  Status;
+
+  Status = EFI_TIMEOUT;
+  Int    = 0;
+  for (i = 0; i < CK_SPIN_MAX; i++) {
+    if ((MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE)) & 0x3) == 0) {
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_ARGUMENT), Arg);
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_TRANSFER_MODE), 0);
+  MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_INT_STATUS), 0xFFFFFFFF);
+  Cmd = (UINT16)(((UINT16)CmdIndex << 8) | Flags);
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_COMMAND), Cmd);
+
+  for (i = 0; i < 1000; i++) {
+    Int = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_INT_STATUS));
+    if ((Int & 0xFFFF0000U) != 0) {
+      Status = EFI_DEVICE_ERROR;
+      break;
+    }
+
+    if ((Int & BIT0) != 0) {
+      Status = EFI_SUCCESS;
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  if (IntOut != NULL) {
+    *IntOut = Int;
+  }
+
+  if (RespOut != NULL) {
+    *RespOut = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_RESPONSE));
+  }
+
+  return Status;
+}
+
+/**
+  在 SdMmcPciHcDxe 启动前，用 400kHz 直接发 CMD0/CMD8。
+  目的：把「卡/供电/引脚」与「EDK2 栈」分开 ——
+    · CMD8 回 0x1AA  → 卡在、供电和引脚没问题，问题在 EDK2/驱动；
+    · CMD8 超时      → LDO6/LDO9、pinctrl 或卡槽硬件；
+  测完关 SD clock，SdMmc 自己会再做 reset/init；卡处于 idle 对初始化无害。
+**/
+STATIC
+VOID
+DbyW09SdRawProbe (
+  VOID
+  )
+{
+  UINT16   Clk;
+  UINT16   ClkRead;
+  UINT8    Pwr;
+  UINTN    i;
+  BOOLEAN  Stable;
+
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), 0);
+  gBS->Stall (1000);
+
+  Clk = (UINT16)((0x3F << 8) | BIT0);
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), Clk);
+  Stable = FALSE;
+  for (i = 0; i < CK_SPIN_MAX; i++) {
+    ClkRead = MmioRead16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL));
+    if ((ClkRead & BIT1) != 0) {
+      Stable = TRUE;
+      break;
+    }
+
+    gBS->Stall (100);
+  }
+
+  if (Stable) {
+    MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), (UINT16)(Clk | BIT2));
+  }
+
+  Pwr = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
+  Pwr = (UINT8)((Pwr & (UINT8)~0x0E) | 0x0C | BIT0);
+  MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL), Pwr);
+  MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_TIMEOUT_CONTROL), 0x0E);
+  gBS->Stall (10000);
+
+  mSdRaw0Status = DbyW09SdRawCmd (0, 0, 0, &mSdRaw0Int, NULL);
+  mSdRaw8Status = DbyW09SdRawCmd (
+                    8,
+                    0x1AA,
+                    (UINT16)(BIT1 | BIT3 | BIT4),
+                    &mSdRaw8Int,
+                    &mSdRaw8Resp
+                    );
+
+  MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_INT_STATUS), 0xFFFFFFFF);
+  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), 0);
 }
 
 STATIC
@@ -1326,12 +1625,6 @@ DbyW09ClockProbe (
     VOID                              *Prot;
     NON_DISCOVERABLE_DEVICE           *Dev;
     EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Desc;
-    EFI_HANDLE                        *DbHandles;
-    UINTN                              DbCount;
-    UINTN                              j;
-    EFI_DRIVER_BINDING_PROTOCOL       *Db;
-    EFI_STATUS                         St;
-
     Devs     = NULL;
     DevCount = 0;
     Status   = gBS->LocateHandleBuffer (
@@ -1475,192 +1768,6 @@ DbyW09ClockProbe (
     }
 
     //
-    // ⑨b 点名调用 NonDiscoverablePciDeviceDxe 的 Supported() 和 Start()。
-    //
-    // 为什么必须单独做：ConnectController 在「没有任何 binding 的 Start() 成功」
-    // 时返回 EFI_NOT_FOUND。Supported() 成功但 Start() 失败，症状与「没人认这个
-    // 设备」完全一样，光看 NOT_FOUND 分不出来。
-    //
-    // 上游 Start() 只有两个失败点：
-    //   ① OpenProtocol(EFI_OPEN_PROTOCOL_BY_DRIVER) 失败
-    //   ② InstallProtocolInterface(gEfiPciIoProtocolGuid) 失败 —— 即该 handle 上
-    //      已经有 PciIo 了
-    // 注意 Device->Initialize 并不在 Start() 里调用，它是 PciIo 首次使用时才触发，
-    // 所以指纹校验失败不会让 Start() 失败，别往那个方向想。
-    //
-    // 驱动真实名字是 "PCI I/O protocol emulation driver for non-discoverable devices"，
-    // 按 "non-discover" 子串认，别按 "NonDis" 认 —— 早一版就是这里匹配错了。
-    //
-    CKSAY (L"  [ck] 9b.call its Supported()/Start() directly\r\n");
-    {
-      EFI_HANDLE                  *B2H;
-      UINTN                        B2N;
-      UINTN                        b2i;
-      EFI_DRIVER_BINDING_PROTOCOL *B2D;
-      EFI_COMPONENT_NAME2_PROTOCOL *B2C;
-      CHAR16                      *B2M;
-      EFI_STATUS                   B2S;
-      BOOLEAN                      B2Hit;
-      VOID                        *B2P;
-
-      B2H = NULL;
-      B2N = 0;
-      if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEfiDriverBindingProtocolGuid, NULL, &B2N, &B2H)) && (B2H != NULL)) {
-        for (b2i = 0; (b2i < B2N) && (b2i < 64); b2i++) {
-          B2D = NULL;
-          if (EFI_ERROR (gBS->HandleProtocol (B2H[b2i], &gEfiDriverBindingProtocolGuid, (VOID **)&B2D)) || (B2D == NULL)) {
-            continue;
-          }
-
-          B2C = NULL;
-          B2M = NULL;
-          if (EFI_ERROR (gBS->HandleProtocol (B2D->DriverBindingHandle, &gEfiComponentName2ProtocolGuid, (VOID **)&B2C)) || (B2C == NULL)) {
-            continue;
-          }
-
-          if (EFI_ERROR (DbyGetDriverName2 (B2C, &B2M)) || (B2M == NULL)) {
-            continue;
-          }
-
-          B2Hit = FALSE;
-          {
-            CONST CHAR16 *q = B2M;
-            while (*q != L'\0') {
-              if (((q[0] == L'n') || (q[0] == L'N')) && (q[1] == L'o') && (q[2] == L'n') &&
-                  (q[3] == L'-') && ((q[4] == L'd') || (q[4] == L'D'))) {
-                B2Hit = TRUE;
-                break;
-              }
-
-              q++;
-            }
-          }
-
-          if (B2Hit && (Devs != NULL) && (DevCount > 0)) {
-            //
-            // Start 之前先看这个 handle 上有没有 PciIo。
-            // Start() 里唯一还可能失败的语句就是
-            //   InstallProtocolInterface(&DeviceHandle, &gEfiPciIoProtocolGuid, ...)
-            // 它只在「该 handle 上已经有 PciIo」时返回 EFI_INVALID_PARAMETER。
-            // 所以绑前/绑后各查一次，就能确认 Start 到底有没有把协议装上。
-            // （这是诊断，不是修复代码。）
-            //
-            CKSAY (L"  [ck]     dev handle = %p\r\n", Devs[0]);
-
-            mSd9bRan = TRUE;
-
-            B2P = NULL;
-            B2S = gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-            mSd9bPciBefore = B2S;
-            CKSAY (L"  [ck]     PciIo before Start: %r\r\n", B2S);
-            if (!EFI_ERROR (B2S)) {
-              gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
-            }
-
-            B2S = B2D->Supported (B2D, Devs[0], NULL);
-            mSd9bSupported = B2S;
-            CKSAY (L"  [ck]     its Supported -> %r\r\n", B2S);
-            if (!EFI_ERROR (B2S)) {
-              B2S = B2D->Start (B2D, Devs[0], NULL);
-              mSd9bStart = B2S;
-              CKSAY (L"  [ck]     its Start     -> %r\r\n", B2S);
-
-              B2P = NULL;
-              B2S = gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL);
-              mSd9bPciAfter = B2S;
-              CKSAY (L"  [ck]     PciIo after  Start: %r\r\n", B2S);
-              if (!EFI_ERROR (B2S)) {
-                gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
-              }
-
-              //
-              // PciIo 有了还不够 —— Device->Initialize 回调是在
-              // PciIo.Attributes(EFI_PCI_DEVICE_ENABLE) 时才触发，而且上游
-              // 把它的返回值直接丢弃、无条件置 Dev->Enabled=TRUE、返回 SUCCESS。
-              // 所以必须主动调一次 Attributes 触发它，再自己读寄存器确认时钟
-              // 是否真的开了（读到 0 就说明 Fp 校验会失败，只是没人报错）。
-              //
-              B2P = NULL;
-              if (!EFI_ERROR (gBS->OpenProtocol (Devs[0], &gEfiPciIoProtocolGuid, (VOID **)&B2P, gImageHandle, Devs[0], EFI_OPEN_PROTOCOL_GET_PROTOCOL)) && (B2P != NULL)) {
-                UINT64  Attr = EFI_PCI_DEVICE_ENABLE;
-                EFI_STATUS AS;
-
-                AS = ((EFI_PCI_IO_PROTOCOL *)B2P)->Attributes ((EFI_PCI_IO_PROTOCOL *)B2P, EfiPciIoAttributeOperationEnable, Attr, NULL);
-                mSd9bAttr = AS;
-                CKSAY (L"  [ck]     PciIo.Attributes -> %r\r\n", AS);
-                gBS->CloseProtocol (Devs[0], &gEfiPciIoProtocolGuid, gImageHandle, Devs[0]);
-
-                {
-                  UINT32 Ce = 0, Ca = 0, Cv = 0;
-                  Ce = MmioRead32 ((UINTN)DBY_APP_SDCC_BASE + 0x40);
-                  Ca = MmioRead32 ((UINTN)DBY_APP_SDCC_BASE + 0xFC);
-                  Cv = (UINT32)MmioRead16 ((UINTN)DBY_APP_SDCC_BASE + 0xFE);
-                  mSd9bCaps = Ce;
-                  mSd9bVer  = Cv;
-                  CKSAY (L"  [ck]     after enable: caps=0x%08x ver=0x%04x raw40=0x%08x\r\n", Ce, Cv, Ca);
-                }
-              }
-            } else {
-              CKSAY (L"  [ck]     (Supported 失败，不调 Start)\r\n");
-            }
-          }
-
-          FreePool (B2M);
-        }
-
-        FreePool (B2H);
-      } else {
-        CKSAY (L"  [ck]     (拿不到 DriverBinding 列表)\r\n");
-      }
-    }
-
-
-  //
-  // DriverBinding 总数：每个已 dispatch 的驱动都会注册一个。
-  // 数字太少说明有一批驱动压根没被 dispatch，那样 ConnectController 自然谁也找不到。
-  //
-    DbHandles = NULL;
-    DbCount   = 0;
-    Status    = gBS->LocateHandleBuffer (
-                       ByProtocol,
-                       &gEfiDriverBindingProtocolGuid,
-                       NULL,
-                       &DbCount,
-                       &DbHandles
-                       );
-    CKSAY (L"  [ck]   DriverBindings = %d (status %r)\r\n", (UINT32)DbCount, Status);
-
-    //
-    // 挨个问一遍：把每个 DriverBinding 的 Supported() 对我们的设备调一次，
-    // 只打印「不是 EFI_UNSUPPORTED」的那些 —— 也就是真正能认、或者
-    // 因为别的原因（ACCESS_DENIED / ALREADY_STARTED / 参数错）没认的。
-    // 全是 UNSUPPORTED 就说明确实没有任何 binding 愿意接，得回去查它有没有 dispatch。
-    //
-    for (j = 0; (DbHandles != NULL) && (j < DbCount) && (j < 64); j++) {
-      Db     = NULL;
-      St     = EFI_UNSUPPORTED;
-      Status = gBS->HandleProtocol (DbHandles[j], &gEfiDriverBindingProtocolGuid, (VOID **)&Db);
-      if (EFI_ERROR (Status) || (Db == NULL) || (Db->Supported == NULL)) {
-        continue;
-      }
-
-      if ((Devs == NULL) || (DevCount == 0)) {
-        break;
-      }
-
-      St = Db->Supported (Db, Devs[0], NULL);
-      if (St != EFI_UNSUPPORTED) {
-        CKSAY (L"  [ck]   binding#%d ver=%d Supported -> %r\r\n", (UINT32)j, (UINT32)Db->Version, St);
-      }
-    }
-
-    CKSAY (L"  [ck]   (only non-UNSUPPORTED bindings listed above)\r\n");
-
-    if (DbHandles != NULL) {
-      FreePool (DbHandles);
-    }
-
-    //
     // Devs 的缓冲在第一个块里分配，这里统一释放（上面 Supported() 探测还要用）。
     //
     if (Devs != NULL) {
@@ -1671,6 +1778,14 @@ DbyW09ClockProbe (
   Proto  = NULL;
   Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
   CKSAY (L"  [ck]   PassThru after connect: %s\r\n", EFI_ERROR (Status) ? L"MISSING" : L"PRESENT");
+
+  //
+  // ⑨p 硬件侧先补齐：SDC2 pinctrl + PM8150L LDO6/LDO9，然后 400kHz CMD0/CMD8。
+  //     这一步放在 SdMmc 启动之前；CMD8 有回 0x1AA 就证明卡、供电、引脚都 OK。
+  //
+  CKSAY (L"  [ck] 9p.pins + PMIC LDO6/LDO9 + raw CMD0/CMD8\r\n");
+  DbyW09PowerAndPins ();
+  DbyW09SdRawProbe ();
 
   //
   // ⑩ 真正把 SD 栈拉起来 —— 前面 ①-⑨ 全是只读探针，到这一步才写寄存器。
@@ -1914,78 +2029,20 @@ DbyW09ClockProbe (
   }
 
   //
-  // ⑪ 把系统里每个 DriverBinding 的驱动名打出来。
+  // ⑪ 只统计 DriverBinding 总数；PCD 把 ComponentName/Name2 全关了，
+  //    名字不可用（按 FV GUID 找驱动见 ⑩b）。
   //
-  //   为什么需要这一步：connect 返回 EFI_NOT_FOUND 只说明"没有任何 DriverBinding
-  //   认这个设备"，但分不清是「那个驱动没 dispatch」还是「它 dispatch 了却拒了」。
-  //   DriverBindings 总数只有 20（完整固件一般 30-60）本身就是「有一批 UEFI_DRIVER
-  //   从没被加载」的旁证。把名字列出来就能直接确认 NonDiscoverablePciDeviceDxe
-  //   到底在不在这个列表里 —— 在 ⇒ 它 Supported() 拒绝了；不在 ⇒ 它压根没跑。
-  //
-  CKSAY (L"  [ck] 11.driver bindings on screen\r\n");
+  CKSAY (L"  [ck] 11.driver binding count\r\n");
   {
-    EFI_HANDLE                     *DH;
-    UINTN                           DN;
-    UINTN                           k;
-    EFI_DRIVER_BINDING_PROTOCOL    *D2;
-    EFI_COMPONENT_NAME2_PROTOCOL   *Cn;
-    CHAR16                         *Nm;
-    EFI_STATUS                      S3;
+    EFI_HANDLE  *DH;
+    UINTN       DN;
+    EFI_STATUS  S3;
 
     DH = NULL;
     DN = 0;
-    S3 = gBS->LocateHandleBuffer (
-                ByProtocol,
-                &gEfiDriverBindingProtocolGuid,
-                NULL,
-                &DN,
-                &DH
-                );
+    S3 = gBS->LocateHandleBuffer (ByProtocol, &gEfiDriverBindingProtocolGuid, NULL, &DN, &DH);
     CKSAY (L"  [ck]    total=%d (%r)\r\n", (UINT32)DN, S3);
     mSdDriverBindings = DN;
-
-    for (k = 0; (DH != NULL) && (k < DN) && (k < 40); k++) {
-      D2 = NULL;
-      if (EFI_ERROR (gBS->HandleProtocol (DH[k], &gEfiDriverBindingProtocolGuid, (VOID **)&D2)) || (D2 == NULL)) {
-        continue;
-      }
-
-      Cn = NULL;
-      Nm = NULL;
-      if (EFI_ERROR (gBS->HandleProtocol (D2->DriverBindingHandle, &gEfiComponentName2ProtocolGuid, (VOID **)&Cn)) || (Cn == NULL)) {
-        CKSAY (L"  [ck]    %d. (no name) ver=%d\r\n", (UINT32)k, (UINT32)D2->Version);
-        continue;
-      }
-
-      if (EFI_ERROR (DbyGetDriverName2 (Cn, &Nm)) || (Nm == NULL)) {
-        CKSAY (L"  [ck]    %d. (unnamed) ver=%d\r\n", (UINT32)k, (UINT32)D2->Version);
-        continue;
-      }
-
-      CKSAY (L"  [ck]    %d. %s\r\n", (UINT32)k, Nm);
-      //
-      // 注意：这个驱动的 ComponentName 里写的是
-      //   "PCI I/O protocol emulation driver for non-discoverable devices"
-      // 不含 "NonDis" 前缀。早一版按 "NonDis" 匹配，永远 0 命中，
-      // 于是把"驱动已加载"误报成 NOT LOADED，白绕一圈。
-      // 改成匹配小写的 "non-discover"（大小写不敏感地逐字符看两种写法）。
-      //
-      {
-        CONST CHAR16 *q = Nm;
-        while (*q != L'\0') {
-          // "non-discoverable" / "Non-Discoverable" 两种写法都认
-          if (((q[0] == L'n') || (q[0] == L'N')) && (q[1] == L'o') && (q[2] == L'n') &&
-              (q[3] == L'-') && ((q[4] == L'd') || (q[4] == L'D'))) {
-            mSdNonDiscFound = TRUE;
-            break;
-          }
-
-          q++;
-        }
-      }
-      FreePool (Nm);
-    }
-
     if (DH != NULL) {
       FreePool (DH);
     }
@@ -2114,6 +2171,61 @@ DbyW09AppendSdSummary (
     mSdPresent,
     mSdClkStable ? L"YES" : L"NO",
     (UINT32)mSdClkCtrl
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] PMIC ver=%d vreg=%d Cidx=%d models=%08x/%08x/%08x/%08x\r\n",
+    mSdPmicVerFound ? 1 : 0,
+    mSdPmicVregFound ? 1 : 0,
+    (INT32)mSdPmicLIndex,
+    mSdPmicModels[0],
+    mSdPmicModels[1],
+    mSdPmicModels[2],
+    mSdPmicModels[3]
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] pins=%08x->%08x raw0=%r(0x%08x) raw8=%r(0x%08x) resp=0x%08x\r\n",
+    mSdPinsBefore,
+    mSdPinsAfter,
+    mSdRaw0Status,
+    mSdRaw0Int,
+    mSdRaw8Status,
+    mSdRaw8Int,
+    mSdRaw8Resp
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] LDO6 uv=%d->%d en=%d->%d set=%r mode=%r ctrl=%r\r\n",
+    mSdLdo6UvBefore,
+    mSdLdo6UvAfter,
+    mSdLdo6EnBefore,
+    mSdLdo6EnAfter,
+    mSdLdo6Set,
+    mSdLdo6Mode,
+    mSdLdo6Ctrl
+    );
+  DbyDiagAppend (Line);
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] LDO9 uv=%d->%d en=%d->%d set=%r mode=%r ctrl=%r\r\n",
+    mSdLdo9UvBefore,
+    mSdLdo9UvAfter,
+    mSdLdo9EnBefore,
+    mSdLdo9EnAfter,
+    mSdLdo9Set,
+    mSdLdo9Mode,
+    mSdLdo9Ctrl
     );
   DbyDiagAppend (Line);
 

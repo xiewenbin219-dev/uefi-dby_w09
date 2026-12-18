@@ -470,7 +470,7 @@ DbySdccInitialize (
     Ok = FALSE;
   }
 
-  if ((Ver >> 8) < 0x02 || (Ver >> 8) > 0x05) {
+  if ((Ver & 0xFF) < 0x02 || (Ver & 0xFF) > 0x05) {
     Ok = FALSE;
   }
 
