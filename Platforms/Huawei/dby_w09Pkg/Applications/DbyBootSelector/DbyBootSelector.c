@@ -284,7 +284,7 @@ ScanDirectory (
 // 直接 OutputString 打出来的东西会被擦掉（踩过一次）。所以这里先攒着，
 // 等 DrawMenu 画完菜单再一次性吐到屏幕上。
 //
-#define DIAG_TEXT_MAX  3072
+#define DIAG_TEXT_MAX  6144
 STATIC CHAR16  mDiagText[DIAG_TEXT_MAX];
 STATIC UINTN   mDiagLen = 0;
 
@@ -563,6 +563,24 @@ DbyW09DiagBlockIo (
   FreePool (Handles);
 }
 
+//
+// SD 栈只在第一次扫描前拉起一次；后续 CollectBootItems()（启动文件返回后重扫）
+// 不再重复 install override / 注册设备 / ConnectController。
+//
+STATIC BOOLEAN  mSdStackProbed = FALSE;
+
+STATIC
+VOID
+DbyW09ClockProbe (
+  VOID
+  );
+
+STATIC
+VOID
+DbyW09AppendSdSummary (
+  VOID
+  );
+
 STATIC
 VOID
 CollectBootItems (
@@ -582,11 +600,27 @@ CollectBootItems (
   mDiagLen       = 0;
   mDiagText[0]   = L'\0';
 
+  //
+  // ★ 必须先拉起 SD 栈、再扫 SimpleFileSystem。
+  //   原先把 DbyW09ClockProbe() 放在 DrawMenu() 末尾：
+  //     CollectBootItems() 先扫（此时卡还没枚举）→ DrawMenu() 才 connect
+  //   ⇒ 即使 SD 栈成功，本轮菜单也看不到卡上的文件，必须重启一次
+  //     或等下轮 CollectBootItems()（只有启动过文件返回才会再跑）。
+  //   现在顺序改成：ClockProbe（含 connect 3 次）→ 扫描 FS。
+  //
+  if (!mSdStackProbed) {
+    DbyW09ClockProbe ();
+    mSdStackProbed = TRUE;
+  }
+
   /* 先看自研 SD 驱动的自检结果 */
   DbyW09DiagSdcc ();
 
   /* 再列块设备 —— 这一层决定 SD 卡到底枚举出来没有 */
   DbyW09DiagBlockIo ();
+
+  /* 把 SD 栈的关键返回值打进固定摘要（会被 DrawMenu 在 ClearScreen 之后显示） */
+  DbyW09AppendSdSummary ();
   Handles        = NULL;
   Count          = 0;
 
@@ -1529,6 +1563,76 @@ DbyW09ClockProbe (
   #undef CKSAY
 }
 
+/**
+  把 SD 栈的关键结果追加进 mDiagText。
+  DbyW09ClockProbe() 里的 CKSAY 是实时打印的，会先被后面的 ClearScreen 擦掉；
+  这份摘要由 DrawMenu() 在 ClearScreen 之后和菜单一起显示。
+**/
+STATIC
+VOID
+DbyW09AppendSdSummary (
+  VOID
+  )
+{
+  EFI_STATUS  Status;
+  VOID        *Proto;
+  CHAR16      Line[240];
+
+  DbyDiagAppend (L"  ===== SD STACK =====\r\n");
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] override=%s register=%r conn1=%r conn2=%r conn3=%r\r\n",
+    mSdOvDone ? L"OK" : L"FAIL",
+    mSdReg,
+    mSdConn1,
+    mSdConn2,
+    mSdConn3
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] NonDiscDxe=%s\r\n",
+    mSdNonDiscFound ? L"LOADED" : L"NOT LOADED"
+    );
+  DbyDiagAppend (Line);
+
+  if (mSd9bRan) {
+    UnicodeSPrint (
+      Line,
+      sizeof (Line),
+      L"  [sd] 9b Supported=%r Start=%r PciIo(pre=%r post=%r) Attr=%r\r\n",
+      mSd9bSupported,
+      mSd9bStart,
+      mSd9bPciBefore,
+      mSd9bPciAfter,
+      mSd9bAttr
+      );
+    DbyDiagAppend (Line);
+    if (mSd9bCaps != 0xDEADBEEF) {
+      UnicodeSPrint (
+        Line,
+        sizeof (Line),
+        L"  [sd] caps=0x%08x ver=0x%04x\r\n",
+        mSd9bCaps,
+        mSd9bVer
+        );
+      DbyDiagAppend (Line);
+    }
+  } else {
+    DbyDiagAppend (L"  [sd] 9b NOT RUN\r\n");
+  }
+
+  Proto  = NULL;
+  Status = gBS->LocateProtocol (&gEfiSdMmcPassThruProtocolGuid, NULL, &Proto);
+  DbyDiagAppend (L"  [sd] PassThru=");
+  DbyDiagAppend (EFI_ERROR (Status) ? L"MISSING\r\n" : L"PRESENT\r\n");
+
+  DbyDiagAppend (L"  =====================\r\n");
+}
+
 STATIC
 VOID
 DrawMenu (
@@ -1594,10 +1698,10 @@ DrawMenu (
   }
 
   //
-  // SDCC2 时钟探针放在最后：它会真的写 GCC 寄存器。
-  // 之所以不在驱动里做，见 DbyW09ClockProbe 上方的说明。
+  // SD 栈的拉起（DbyW09ClockProbe）与 SD 摘要已经在 CollectBootItems() 里、
+  // 扫 SimpleFileSystem 之前做完了。这里不要再调一次：它会重复写 GCC /
+  // 重装 override / 再注册一遍设备，而且此时菜单已经画完，扫描结果也不会刷新。
   //
-  DbyW09ClockProbe ();
 }
 
 /**
