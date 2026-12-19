@@ -1191,11 +1191,8 @@ DbyCmdDbReadResource (
     return FALSE;
   }
 
-  // Header layout: fixed header/slave table ends at 0x90. The global footer
-  // (checksum/reserved) begins after the eight slave descriptors.
-  if ((Db[0x88] | Db[0x89] | Db[0x8A] | Db[0x8B] | Db[0x8C] | Db[0x8D] | Db[0x8E] | Db[0x8F]) != 0) {
-    return FALSE;
-  }
+  // Fixed header: 8-byte version/magic + eight 16-byte slave descriptors +
+  // 8-byte checksum/reserved footer.
 
   HeaderSize = DBY_CMD_DB_HEADER_SIZE;
   DataStart  = DBY_CMD_DB_DATA_OFF;
