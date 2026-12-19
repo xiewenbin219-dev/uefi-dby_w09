@@ -732,6 +732,7 @@ TotalItemCount (
 #define DBY_SDCC_PWRCTL_STATUS       0x240
 #define DBY_SDCC_PWRCTL_CLEAR        0x248
 #define DBY_SDCC_PWRCTL_CTL          0x24C
+#define DBY_SDCC_PWRCTL_ACK          0x5U
 
 #define DBY_PWRCTL_BUS_OFF           BIT0
 #define DBY_PWRCTL_BUS_ON            BIT1
@@ -756,6 +757,19 @@ TotalItemCount (
 #define DBY_TLMM_GPIO77_CTL       0x0F94D000U
 #define DBY_TLMM_GPIO77_IO        0x0F94D004U
 #define DBY_TLMM_SDC2_CTL         0x0F9B7000U
+
+// SM8250 shared-memory Command DB. MemoryMapLib reserves this uncached region;
+// parse only the table and never issue RPMh requests from this diagnostic.
+#define DBY_CMD_DB_BASE           0x80860000U
+#define DBY_CMD_DB_SIZE           0x00020000U
+#define DBY_CMD_DB_HEADER_SIZE   0x90U
+#define DBY_CMD_DB_DATA_OFF       DBY_CMD_DB_HEADER_SIZE
+#define DBY_CMD_DB_MAX_SLAVES     8U
+#define DBY_CMD_DB_MAX_ENTRIES    512U
+#define DBY_CMD_DB_SLAVE_OFF      0x08U
+#define DBY_CMD_DB_SLAVE_SIZE     0x10U
+#define DBY_CMD_DB_ENTRY_SIZE     0x18U
+#define DBY_CMD_DB_MAGIC          0x0C0330DBU
 
 #define CK_SPIN_MAX               400
 
@@ -821,6 +835,14 @@ STATIC UINT32      mSdPwrCtlAfterClear = 0;
 STATIC UINT32      mSdPwrCtlFinal    = 0;
 STATIC UINT32      mSdPwrAck         = 0;
 STATIC UINT8       mSdPowerControl   = 0;
+STATIC UINT32      mSdCmdDbMagic     = 0;
+STATIC UINT32      mSdCmdDbVersion   = 0;
+STATIC UINT32      mSdLdoc6Addr      = 0;
+STATIC UINT32      mSdLdoc6AuxLen    = 0;
+STATIC UINT32      mSdLdoc6Aux0      = 0;
+STATIC UINT32      mSdLdoc9Addr      = 0;
+STATIC UINT32      mSdLdoc9AuxLen    = 0;
+STATIC UINT32      mSdLdoc9Aux0      = 0;
 STATIC EFI_STATUS  mSdRaw0Status     = EFI_NOT_STARTED;
 STATIC EFI_STATUS  mSdRaw8Status     = EFI_NOT_STARTED;
 STATIC UINT32      mSdRaw0Int        = 0;
@@ -1128,6 +1150,147 @@ DbyDirectStartByGuid (
 }
 
 /**
+  Read the reserved Qualcomm Command DB without invoking RPMh or PMIC services.
+  Return the resource address and the first aux dword for an exact 8-byte ID.
+  The structure layout is shared with Linux drivers/soc/qcom/cmd-db.c and the
+  local DBY WOA cmd-db diagnostic readers. No command is submitted by this code.
+**/
+STATIC
+BOOLEAN
+DbyCmdDbReadResource (
+  IN  CONST CHAR8  *Name,
+  OUT UINT32       *Address,
+  OUT UINT32       *AuxLength,
+  OUT UINT32       *Aux0
+  )
+{
+  volatile CONST UINT8  *Db;
+  UINT32                Magic;
+  UINT32                DataStart;
+  UINT32                Slave;
+  UINT32                HeaderSize;
+  UINT32                Count;
+  UINT32                HeaderOffset;
+  UINT32                DataOffset;
+  UINT32                Entry;
+  UINT32                Offset;
+  UINT32                Length;
+  UINT32                i;
+  UINT8                 Id[8];
+  BOOLEAN               Match;
+
+  *Address   = 0;
+  *AuxLength = 0;
+  *Aux0      = 0;
+  Db = (volatile CONST UINT8 *)(UINTN)DBY_CMD_DB_BASE;
+
+  Magic = (UINT32)Db[4] | ((UINT32)Db[5] << 8) | ((UINT32)Db[6] << 16) | ((UINT32)Db[7] << 24);
+  mSdCmdDbVersion = (UINT32)Db[0] | ((UINT32)Db[1] << 8) | ((UINT32)Db[2] << 16) | ((UINT32)Db[3] << 24);
+  mSdCmdDbMagic   = Magic;
+  if (Magic != DBY_CMD_DB_MAGIC) {
+    return FALSE;
+  }
+
+  // Header layout: fixed header/slave table ends at 0x90. The global footer
+  // (checksum/reserved) begins after the eight slave descriptors.
+  if ((Db[0x88] | Db[0x89] | Db[0x8A] | Db[0x8B] | Db[0x8C] | Db[0x8D] | Db[0x8E] | Db[0x8F]) != 0) {
+    return FALSE;
+  }
+
+  HeaderSize = DBY_CMD_DB_HEADER_SIZE;
+  DataStart  = DBY_CMD_DB_DATA_OFF;
+  SetMem (Id, sizeof (Id), 0);
+  for (i = 0; (i < sizeof (Id)) && (Name[i] != '\0'); i++) {
+    Id[i] = (UINT8)Name[i];
+  }
+
+  for (Slave = 0; Slave < DBY_CMD_DB_MAX_SLAVES; Slave++) {
+    UINT32  SlaveOff;
+    UINT32  j;
+    UINT32  TableStart;
+    UINT32  AuxStart;
+
+    SlaveOff = DBY_CMD_DB_SLAVE_OFF + Slave * DBY_CMD_DB_SLAVE_SIZE;
+    if ((SlaveOff + DBY_CMD_DB_SLAVE_SIZE) > HeaderSize) {
+      break;
+    }
+
+    // struct rsc_hdr: slv_id, header_offset, data_offset, count, version.
+    if ((Db[SlaveOff] | Db[SlaveOff + 1]) == 0) {
+      continue;
+    }
+
+    HeaderOffset = (UINT32)Db[SlaveOff + 2] | ((UINT32)Db[SlaveOff + 3] << 8);
+    DataOffset   = (UINT32)Db[SlaveOff + 4] | ((UINT32)Db[SlaveOff + 5] << 8);
+    Count        = (UINT32)Db[SlaveOff + 6] | ((UINT32)Db[SlaveOff + 7] << 8);
+    if ((Count == 0) || (Count > DBY_CMD_DB_MAX_ENTRIES) ||
+        (HeaderOffset > (DBY_CMD_DB_SIZE - DataStart)) ||
+        (DataOffset > (DBY_CMD_DB_SIZE - DataStart)) ||
+        ((Count * DBY_CMD_DB_ENTRY_SIZE) > (DBY_CMD_DB_SIZE - DataStart - HeaderOffset)))
+    {
+      continue;
+    }
+
+    TableStart = DataStart + HeaderOffset;
+    AuxStart   = DataStart + DataOffset;
+    for (j = 0; j < Count; j++) {
+      UINT32  k;
+
+      Offset = TableStart + j * DBY_CMD_DB_ENTRY_SIZE;
+      if ((Offset + DBY_CMD_DB_ENTRY_SIZE) > DBY_CMD_DB_SIZE) {
+        break;
+      }
+
+      Match = TRUE;
+      for (k = 0; k < sizeof (Id); k++) {
+        if (Db[Offset + k] != Id[k]) {
+          Match = FALSE;
+          break;
+        }
+      }
+
+      if (!Match) {
+        continue;
+      }
+
+      // cmd_db_entry: name[8], priority[2], address(u32), len(u16), offset(u16).
+      *Address = (UINT32)Db[Offset + 16] | ((UINT32)Db[Offset + 17] << 8) |
+                 ((UINT32)Db[Offset + 18] << 16) | ((UINT32)Db[Offset + 19] << 24);
+      Length = (UINT32)Db[Offset + 20] | ((UINT32)Db[Offset + 21] << 8);
+      Offset = (UINT32)Db[Offset + 22] | ((UINT32)Db[Offset + 23] << 8);
+      if ((AuxStart > DBY_CMD_DB_SIZE) ||
+          (Offset > (DBY_CMD_DB_SIZE - AuxStart)) ||
+          (Length > (DBY_CMD_DB_SIZE - AuxStart - Offset)))
+      {
+        *Address = 0;
+        return FALSE;
+      }
+
+      *AuxLength = Length;
+      if (Length >= sizeof (UINT32)) {
+        Entry   = AuxStart + Offset;
+        *Aux0   = (UINT32)Db[Entry] | ((UINT32)Db[Entry + 1] << 8) |
+                  ((UINT32)Db[Entry + 2] << 16) | ((UINT32)Db[Entry + 3] << 24);
+      }
+
+      return TRUE;
+    }
+  }
+
+  return FALSE;
+}
+
+STATIC
+VOID
+DbyCmdDbProbeSdLdos (
+  VOID
+  )
+{
+  (VOID)DbyCmdDbReadResource ("ldoc6", &mSdLdoc6Addr, &mSdLdoc6AuxLen, &mSdLdoc6Aux0);
+  (VOID)DbyCmdDbReadResource ("ldoc9", &mSdLdoc9Addr, &mSdLdoc9AuxLen, &mSdLdoc9Aux0);
+}
+
+/**
   r4 之后硬件侧还差两件事：
     1. SDC2 的 clk/cmd/data 特殊 pingroup 在 0x0F9B7000（NORTH+0xB7000）。
        U-Boot DBY-W09 DT：clk bias-disable + drive 16；cmd/data bias-pull-up + drive 10。
@@ -1259,8 +1422,7 @@ DbyW09SdRawProbe (
   UINT32   PendingPwr;
   BOOLEAN  Stable;
 
-  // Clear only requests actually pending at entry. Never clear all bits and
-  // never fabricate SUCCESS without controlling the rails.
+  // Clear only requests actually pending at entry. Never clear all bits.
   mSdPwrCtlBefore = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
   PendingPwr = mSdPwrCtlBefore;
   mSdPwrAck = 0;
@@ -1305,9 +1467,11 @@ DbyW09SdRawProbe (
     return;
   }
 
-  // Reproduce a single 3.0V + BUS_ON request like r6, but do not acknowledge
-  // a pending BUS_ON as success: there is no validated VMMC/VQMMC regulator
-  // operation yet. The PWRCTL status tells whether the host requested rails.
+  // On SM8250 v5 the SDHCI power IRQ is a host-to-firmware request. This
+  // recovery firmware has no regulator callback, so when a BUS_ON arrives we
+  // can only acknowledge the request; this does NOT prove the PMIC rails rose.
+  // The caller checks the BUS_ON bit and skips CMD probing unless the request
+  // cleared within the bounded wait below.
   Pwr = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
   Pwr = (UINT8)((Pwr & (UINT8)~0x0E) | 0x0C | BIT0);
   MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL), Pwr);
@@ -1316,16 +1480,10 @@ DbyW09SdRawProbe (
   gBS->Stall (10000);
 
   mSdPwrCtlFinal = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
-  // No ACK: don't tell the host regulator work succeeded when none was done.
+  // ACK only request classes handled by this fixed-3.0V probe. BUS_ON has no
+  // PMIC regulator worker in UEFI, so return BUS_FAIL and do not issue CMD0.
   if ((mSdPwrCtlFinal & DBY_PWRCTL_BUS_ON) != 0) {
-    mSdPwrAck |= DBY_PWRCTL_BUS_FAIL;
-  }
-
-  if ((mSdPwrCtlFinal & (DBY_PWRCTL_IO_LOW | DBY_PWRCTL_IO_HIGH)) != 0) {
-    mSdPwrAck |= DBY_PWRCTL_IO_FAIL;
-  }
-
-  if (mSdPwrAck != 0) {
+    mSdPwrAck = BIT1;
     MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CTL), mSdPwrAck);
     PendingPwr = mSdPwrCtlFinal;
     for (PwrSpin = 0; (PwrSpin < 10) && (PendingPwr != 0); PwrSpin++) {
@@ -1342,6 +1500,28 @@ DbyW09SdRawProbe (
     mSdRaw8Status = EFI_NOT_READY;
     return;
   }
+
+  // For IO voltage changes we also decline; only fixed 3.0V signaling is
+  // implemented, with no vqmmc voltage-switch callback.
+  if ((mSdPwrCtlFinal & (DBY_PWRCTL_IO_LOW | DBY_PWRCTL_IO_HIGH)) != 0) {
+    mSdPwrAck = BIT3;
+    MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CTL), mSdPwrAck);
+    PendingPwr = mSdPwrCtlFinal;
+    for (PwrSpin = 0; (PwrSpin < 10) && (PendingPwr != 0); PwrSpin++) {
+      MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CLEAR), PendingPwr);
+      gBS->Stall (10);
+      PendingPwr = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
+    }
+
+    if (PendingPwr != 0) {
+      mSdPwrCtlFinal = PendingPwr;
+    }
+    mSdRaw0Status = EFI_NOT_READY;
+    mSdRaw8Status = EFI_NOT_READY;
+    return;
+  }
+
+  mSdPwrAck = 0;
 
   mSdRaw0Status = DbyW09SdRawCmd (0, 0, 0, &mSdRaw0Int, NULL);
   mSdRaw8Status = DbyW09SdRawCmd (
@@ -1742,6 +1922,11 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck] 9p.pins done=0x%08x->0x%08x PMIC ver=%d vreg=%d\r\n",
          mSdPinsBefore, mSdPinsAfter,
          mSdPmicVerFound ? 1 : 0, mSdPmicVregFound ? 1 : 0);
+  DbyCmdDbProbeSdLdos ();
+  CKSAY (L"  [ck] 9p.cmddb magic=0x%08x ver=%u ldoc6=%08x aux=%u:%08x ldoc9=%08x aux=%u:%08x\r\n",
+         mSdCmdDbMagic, mSdCmdDbVersion,
+         mSdLdoc6Addr, mSdLdoc6AuxLen, mSdLdoc6Aux0,
+         mSdLdoc9Addr, mSdLdoc9AuxLen, mSdLdoc9Aux0);
   CKSAY (L"  [ck] 9p.pwrctl before=0x%08x cleared=0x%08x final=0x%08x pwr=0x%02x ack=0x%x\r\n",
          mSdPwrCtlBefore, mSdPwrCtlAfterClear, mSdPwrCtlFinal,
          (UINT32)mSdPowerControl, mSdPwrAck);
@@ -2140,11 +2325,19 @@ DbyW09AppendSdSummary (
   UnicodeSPrint (
     Line,
     sizeof (Line),
-    L"  [sd] PMIC proto ver=%d vreg=%d (presence only); pins=%08x->%08x PWRCTL=%08x/%08x/%08x pwr=%02x ack=%x\r\n",
+    L"  [sd] PMIC proto ver=%d vreg=%d (presence only); pins=%08x->%08x CMDDB=%08x/%u ldoc6=%08x aux=%u:%08x ldoc9=%08x aux=%u:%08x PWRCTL=%08x/%08x/%08x pwr=%02x ack=%x\r\n",
     mSdPmicVerFound ? 1 : 0,
     mSdPmicVregFound ? 1 : 0,
     mSdPinsBefore,
     mSdPinsAfter,
+    mSdCmdDbMagic,
+    mSdCmdDbVersion,
+    mSdLdoc6Addr,
+    mSdLdoc6AuxLen,
+    mSdLdoc6Aux0,
+    mSdLdoc9Addr,
+    mSdLdoc9AuxLen,
+    mSdLdoc9Aux0,
     mSdPwrCtlBefore,
     mSdPwrCtlAfterClear,
     mSdPwrCtlFinal,
