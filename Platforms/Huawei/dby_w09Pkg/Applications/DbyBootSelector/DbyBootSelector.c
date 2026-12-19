@@ -748,57 +748,7 @@ TotalItemCount (
 #define DBY_SDC2_PINS_DRV_MASK    ((7U << 6) | (7U << 3) | (7U << 0))
 #define DBY_SDC2_PINS_VALUE       ((7U << 6) | (3U << 11) | (4U << 3) | (3U << 9) | (4U << 0))
 
-/* Qualcomm PMIC Version / VREG（QcomPkg 的最小 ABI 定义） */
-#define DBY_PMIC_MODEL_PM8150L    0x1FU
-#define DBY_LDO6_ID               5U
-#define DBY_LDO9_ID               8U
-#define DBY_LDO_UV                2960000U
-#define DBY_LDO_MODE_NPM          4U
-
-typedef struct {
-  UINT32  PmicModel;
-  UINT32  PmicAllLayerRevision;
-  UINT32  PmicMetalRevision;
-  UINT32  SlaveCount;
-} DBY_PMIC_DEVICE_INFO;
-
-typedef EFI_STATUS (EFIAPI *DBY_PM_GET_PMIC_INFO)(UINT32, DBY_PMIC_DEVICE_INFO *);
-typedef EFI_STATUS (EFIAPI *DBY_PM_GET_PRIMARY_PMIC_INDEX)(UINT32 *);
-typedef EFI_STATUS (EFIAPI *DBY_PM_GET_PMIC_INFO_EXT)(UINT32, VOID *);
-
-typedef struct {
-  UINT64                         Revision;
-  DBY_PM_GET_PMIC_INFO           GetPmicInfo;
-  DBY_PM_GET_PRIMARY_PMIC_INDEX  GetPrimaryPmicIndex;
-  DBY_PM_GET_PMIC_INFO_EXT       GetPmicInfoExt;
-} DBY_PMIC_VERSION_PROTOCOL;
-
-typedef struct {
-  UINT32   PullDown;
-  UINT32   SwMode;
-  UINT32   PinCtrled;
-  UINT32   SwEnable;
-  BOOLEAN  VregOk;
-} DBY_PMIC_VREG_STATUS;
-
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_CONTROL)(UINT32, UINT32, BOOLEAN);
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_SET_LEVEL)(UINT32, UINT32, UINT32);
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_GET_LEVEL)(UINT32, UINT32, UINT32 *);
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_SET_PWR_MODE)(UINT32, UINT32, UINT32);
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_MULTIPHASE_CTRL)(UINT32, UINT32, UINT32);
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_GET_STATUS)(UINT32, UINT32, DBY_PMIC_VREG_STATUS *);
-typedef EFI_STATUS (EFIAPI *DBY_PM_VREG_SET_LEVEL_UV)(UINT32, UINT32, UINT32);
-
-typedef struct {
-  UINT64                         Revision;
-  DBY_PM_VREG_CONTROL            VregControl;
-  DBY_PM_VREG_SET_LEVEL          VregSetLevel;
-  DBY_PM_VREG_GET_LEVEL          VregGetLevel;
-  DBY_PM_VREG_SET_PWR_MODE       VregSetPwrMode;
-  DBY_PM_VREG_MULTIPHASE_CTRL    VregMultiphaseCtrl;
-  DBY_PM_VREG_GET_STATUS         VregGetStatus;
-  DBY_PM_VREG_SET_LEVEL_UV       VregSetLevelUv;
-} DBY_PMIC_VREG_PROTOCOL;
+/* Qualcomm PMIC protocol GUIDs: probe presence only; do not call opaque handlers here. */
 
 //
 // 屏幕只有固定行数，前面步骤一多就会把关键结果顶出可视区。
@@ -848,24 +798,8 @@ STATIC EFI_STATUS  mSdDxeStart       = EFI_NOT_STARTED;
 STATIC BOOLEAN     mSdGuidDone       = FALSE;
 STATIC BOOLEAN     mSdPmicVerFound   = FALSE;
 STATIC BOOLEAN     mSdPmicVregFound  = FALSE;
-STATIC INT32       mSdPmicLIndex     = -1;
-STATIC UINT32      mSdPmicModels[4]  = { 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF };
 STATIC UINT32      mSdPinsBefore     = 0;
 STATIC UINT32      mSdPinsAfter      = 0;
-STATIC UINT32      mSdLdo6UvBefore   = 0xFFFFFFFF;
-STATIC UINT32      mSdLdo6UvAfter    = 0xFFFFFFFF;
-STATIC UINT32      mSdLdo6EnBefore   = 0xFFFFFFFF;
-STATIC UINT32      mSdLdo6EnAfter    = 0xFFFFFFFF;
-STATIC EFI_STATUS  mSdLdo6Set        = EFI_NOT_STARTED;
-STATIC EFI_STATUS  mSdLdo6Mode       = EFI_NOT_STARTED;
-STATIC EFI_STATUS  mSdLdo6Ctrl       = EFI_NOT_STARTED;
-STATIC UINT32      mSdLdo9UvBefore   = 0xFFFFFFFF;
-STATIC UINT32      mSdLdo9UvAfter    = 0xFFFFFFFF;
-STATIC UINT32      mSdLdo9EnBefore   = 0xFFFFFFFF;
-STATIC UINT32      mSdLdo9EnAfter    = 0xFFFFFFFF;
-STATIC EFI_STATUS  mSdLdo9Set        = EFI_NOT_STARTED;
-STATIC EFI_STATUS  mSdLdo9Mode       = EFI_NOT_STARTED;
-STATIC EFI_STATUS  mSdLdo9Ctrl       = EFI_NOT_STARTED;
 STATIC EFI_STATUS  mSdRaw0Status     = EFI_NOT_STARTED;
 STATIC EFI_STATUS  mSdRaw8Status     = EFI_NOT_STARTED;
 STATIC UINT32      mSdRaw0Int        = 0;
@@ -1172,39 +1106,6 @@ DbyDirectStartByGuid (
   return TRUE;
 }
 
-STATIC
-VOID
-DbyW09PmicGetLdoState (
-  IN  DBY_PMIC_VREG_PROTOCOL  *Vreg,
-  IN  UINT32                  Idx,
-  IN  UINT32                  Ldo,
-  OUT UINT32                  *Uv,
-  OUT UINT32                  *En
-  )
-{
-  DBY_PMIC_VREG_STATUS  St;
-  UINT32                Volt;
-  EFI_STATUS            Status;
-
-  *Uv = 0xFFFFFFFF;
-  *En = 0xFFFFFFFF;
-  if (Vreg == NULL) {
-    return;
-  }
-
-  ZeroMem (&St, sizeof (St));
-  Status = Vreg->VregGetStatus (Idx, Ldo, &St);
-  if (!EFI_ERROR (Status)) {
-    *En = (UINT32)St.SwEnable;
-  }
-
-  Volt   = 0;
-  Status = Vreg->VregGetLevel (Idx, Ldo, &Volt);
-  if (!EFI_ERROR (Status)) {
-    *Uv = Volt;
-  }
-}
-
 /**
   r4 之后硬件侧还差两件事：
     1. SDC2 的 clk/cmd/data 特殊 pingroup 在 0x0F9B7000（NORTH+0xB7000）。
@@ -1219,12 +1120,8 @@ DbyW09PowerAndPins (
   )
 {
   UINT32                    Reg;
-  UINTN                     i;
-  UINT32                    Idx;
-  EFI_STATUS                Status;
-  DBY_PMIC_VERSION_PROTOCOL *Ver;
-  DBY_PMIC_VREG_PROTOCOL    *Vreg;
-  DBY_PMIC_DEVICE_INFO      Info;
+  EFI_STATUS  Status;
+  VOID        *Protocol;
 
   //
   // ① 引脚：只改 U-Boot DT 里用到的 pull/drive 字段，保留寄存器其他位。
@@ -1235,56 +1132,20 @@ DbyW09PowerAndPins (
   mSdPinsAfter = MmioRead32 ((UINTN)DBY_TLMM_SDC2_CTL);
 
   //
-  // ② PMIC：先确认 PmicDxe 的两个协议都在，再枚举找出 PM8150L 的 index。
+  // PMIC protocol entry points are synchronous opaque firmware code and cannot
+  // be safely timed out here. r5 stopped in this phase. Keep the protocol check
+  // only (no PMIC method calls) until the SD path is proven safe; voltage rails
+  // remain whatever the platform firmware configured.
   //
-  Ver  = NULL;
-  Vreg = NULL;
-  Status = gBS->LocateProtocol ((EFI_GUID *)&mDbyPmicVersionGuid, NULL, (VOID **)&Ver);
-  mSdPmicVerFound = (BOOLEAN)(!EFI_ERROR (Status) && (Ver != NULL));
-  Status = gBS->LocateProtocol ((EFI_GUID *)&mDbyPmicVregGuid, NULL, (VOID **)&Vreg);
-  mSdPmicVregFound = (BOOLEAN)(!EFI_ERROR (Status) && (Vreg != NULL));
+  Protocol = NULL;
+  Status = gBS->LocateProtocol ((EFI_GUID *)&mDbyPmicVersionGuid, NULL, &Protocol);
+  mSdPmicVerFound = (BOOLEAN)(!EFI_ERROR (Status) && (Protocol != NULL));
+  Protocol = NULL;
+  Status = gBS->LocateProtocol ((EFI_GUID *)&mDbyPmicVregGuid, NULL, &Protocol);
+  mSdPmicVregFound = (BOOLEAN)(!EFI_ERROR (Status) && (Protocol != NULL));
 
-  mSdPmicLIndex = -1;
-  for (i = 0; i < 8; i++) {
-    if (mSdPmicVerFound) {
-      ZeroMem (&Info, sizeof (Info));
-      Status = Ver->GetPmicInfo ((UINT32)i, &Info);
-      if (!EFI_ERROR (Status)) {
-        if (i < 4) {
-          mSdPmicModels[i] = Info.PmicModel;
-        }
-
-        if ((Info.PmicModel == DBY_PMIC_MODEL_PM8150L) && (mSdPmicLIndex < 0)) {
-          mSdPmicLIndex = (INT32)i;
-        }
-
-        continue;
-      }
-    }
-
-    if (i < 4) {
-      mSdPmicModels[i] = 0xFFFFFFFF;
-    }
-  }
-
-  if ((Vreg == NULL) || (mSdPmicLIndex < 0)) {
-    return;
-  }
-
-  Idx = (UINT32)mSdPmicLIndex;
-  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO6_ID, &mSdLdo6UvBefore, &mSdLdo6EnBefore);
-  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO9_ID, &mSdLdo9UvBefore, &mSdLdo9EnBefore);
-
-  mSdLdo6Set  = Vreg->VregSetLevelUv (Idx, DBY_LDO6_ID, DBY_LDO_UV);
-  mSdLdo6Mode = Vreg->VregSetPwrMode (Idx, DBY_LDO6_ID, DBY_LDO_MODE_NPM);
-  mSdLdo6Ctrl = Vreg->VregControl (Idx, DBY_LDO6_ID, TRUE);
-  mSdLdo9Set  = Vreg->VregSetLevelUv (Idx, DBY_LDO9_ID, DBY_LDO_UV);
-  mSdLdo9Mode = Vreg->VregSetPwrMode (Idx, DBY_LDO9_ID, DBY_LDO_MODE_NPM);
-  mSdLdo9Ctrl = Vreg->VregControl (Idx, DBY_LDO9_ID, TRUE);
-
-  gBS->Stall (20000);
-  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO6_ID, &mSdLdo6UvAfter, &mSdLdo6EnAfter);
-  DbyW09PmicGetLdoState (Vreg, Idx, DBY_LDO9_ID, &mSdLdo9UvAfter, &mSdLdo9EnAfter);
+  // Let the next checkpoint line become visible before entering raw MMIO probe.
+  gBS->Stall (10000);
 }
 
 STATIC
@@ -1381,6 +1242,13 @@ DbyW09SdRawProbe (
 
   if (Stable) {
     MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), (UINT16)(Clk | BIT2));
+  }
+
+  // A failed internal clock is diagnostic only; do not issue commands without it.
+  if (!Stable) {
+    mSdRaw0Status = EFI_TIMEOUT;
+    mSdRaw8Status = EFI_TIMEOUT;
+    return;
   }
 
   Pwr = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
@@ -1783,9 +1651,15 @@ DbyW09ClockProbe (
   // ⑨p 硬件侧先补齐：SDC2 pinctrl + PM8150L LDO6/LDO9，然后 400kHz CMD0/CMD8。
   //     这一步放在 SdMmc 启动之前；CMD8 有回 0x1AA 就证明卡、供电、引脚都 OK。
   //
-  CKSAY (L"  [ck] 9p.pins + PMIC LDO6/LDO9 + raw CMD0/CMD8\r\n");
+  CKSAY (L"  [ck] 9p.pins + PMIC protocol presence only; no VREG calls\r\n");
   DbyW09PowerAndPins ();
+  CKSAY (L"  [ck] 9p.pins done=0x%08x->0x%08x PMIC ver=%d vreg=%d\r\n",
+         mSdPinsBefore, mSdPinsAfter,
+         mSdPmicVerFound ? 1 : 0, mSdPmicVregFound ? 1 : 0);
+  CKSAY (L"  [ck] 9p.raw probe begin\r\n");
   DbyW09SdRawProbe ();
+  CKSAY (L"  [ck] 9p.raw probe done raw0=%r raw8=%r resp=0x%08x\r\n",
+         mSdRaw0Status, mSdRaw8Status, mSdRaw8Resp);
 
   //
   // ⑩ 真正把 SD 栈拉起来 —— 前面 ①-⑨ 全是只读探针，到这一步才写寄存器。
@@ -2177,55 +2051,23 @@ DbyW09AppendSdSummary (
   UnicodeSPrint (
     Line,
     sizeof (Line),
-    L"  [sd] PMIC ver=%d vreg=%d Cidx=%d models=%08x/%08x/%08x/%08x\r\n",
+    L"  [sd] PMIC proto ver=%d vreg=%d (presence only); pins=%08x->%08x\r\n",
     mSdPmicVerFound ? 1 : 0,
     mSdPmicVregFound ? 1 : 0,
-    (INT32)mSdPmicLIndex,
-    mSdPmicModels[0],
-    mSdPmicModels[1],
-    mSdPmicModels[2],
-    mSdPmicModels[3]
+    mSdPinsBefore,
+    mSdPinsAfter
     );
   DbyDiagAppend (Line);
 
   UnicodeSPrint (
     Line,
     sizeof (Line),
-    L"  [sd] pins=%08x->%08x raw0=%r(0x%08x) raw8=%r(0x%08x) resp=0x%08x\r\n",
-    mSdPinsBefore,
-    mSdPinsAfter,
+    L"  [sd] raw0=%r(0x%08x) raw8=%r(0x%08x) resp=0x%08x\r\n",
     mSdRaw0Status,
     mSdRaw0Int,
     mSdRaw8Status,
     mSdRaw8Int,
     mSdRaw8Resp
-    );
-  DbyDiagAppend (Line);
-
-  UnicodeSPrint (
-    Line,
-    sizeof (Line),
-    L"  [sd] LDO6 uv=%d->%d en=%d->%d set=%r mode=%r ctrl=%r\r\n",
-    mSdLdo6UvBefore,
-    mSdLdo6UvAfter,
-    mSdLdo6EnBefore,
-    mSdLdo6EnAfter,
-    mSdLdo6Set,
-    mSdLdo6Mode,
-    mSdLdo6Ctrl
-    );
-  DbyDiagAppend (Line);
-  UnicodeSPrint (
-    Line,
-    sizeof (Line),
-    L"  [sd] LDO9 uv=%d->%d en=%d->%d set=%r mode=%r ctrl=%r\r\n",
-    mSdLdo9UvBefore,
-    mSdLdo9UvAfter,
-    mSdLdo9EnBefore,
-    mSdLdo9EnAfter,
-    mSdLdo9Set,
-    mSdLdo9Mode,
-    mSdLdo9Ctrl
     );
   DbyDiagAppend (Line);
 
