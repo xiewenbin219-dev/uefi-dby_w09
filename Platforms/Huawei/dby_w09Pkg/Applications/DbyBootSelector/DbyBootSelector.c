@@ -778,6 +778,32 @@ TotalItemCount (
 #define DBY_CMD_DB_ENTRY_SIZE     0x18U
 #define DBY_CMD_DB_MAGIC          0x0C0330DBU
 
+// SM8250 APPS_RSC (v2) and RPMh VRM register layout, from Linux
+// drivers/regulator/qcom-rpmh-regulator.c.  RSC DRV2 is inside the
+// APSS_HM MMIO mapping (0x17800000..0x25581000) already reserved by
+// MemoryMapLib.  TCS 0 is the active-only command transport.
+#define DBY_RSC_DRV2_BASE         0x18220000U
+#define DBY_RSC_TCS_BASE          0x0D00U
+#define DBY_RSC_IRQ_STATUS        (DBY_RSC_TCS_BASE + 0x04U)
+#define DBY_RSC_IRQ_CLEAR         (DBY_RSC_TCS_BASE + 0x08U)
+#define DBY_RSC_TCS0              (DBY_RSC_TCS_BASE + 0x000U)
+#define DBY_RSC_TCS_WAIT_FOR_DONE 0x10U
+#define DBY_RSC_TCS_CONTROL       0x14U
+#define DBY_RSC_TCS_STATUS        0x18U
+#define DBY_RSC_TCS_ENABLED       0x1CU
+#define DBY_RSC_TCS_CMD0          0x30U
+#define DBY_RSC_TCS_CMD0_STATUS   0x3CU
+#define DBY_RSC_TCS_ACTIVE        (1U << 16)
+#define DBY_RSC_TCS_TRIGGER       (1U << 24)
+#define DBY_RSC_MSGID_WRITE_WAIT  (8U | (1U << 8) | (1U << 16))
+#define DBY_RSC_CMD_COMPL         (1U << 16)
+
+#define DBY_VRM_REG_VOLTAGE       0x0U
+#define DBY_VRM_REG_ENABLE        0x4U
+#define DBY_VRM_REG_MODE          0x8U
+#define DBY_PMIC5_LDO_MODE_HPM    7U
+#define DBY_SD_LDO_VOLTAGE_MV     2960U
+
 #define CK_SPIN_MAX               400
 
 /* SDC2 clk(14/6) cmd(11/3) data(9/0)：pull 两位、drive 三位，同 U-Boot pinctrl-qcom */
@@ -841,6 +867,11 @@ STATIC UINT32      mSdPwrCtlBefore   = 0;
 STATIC UINT32      mSdPwrCtlAfterClear = 0;
 STATIC UINT32      mSdPwrCtlFinal    = 0;
 STATIC UINT32      mSdPwrAck         = 0;
+STATIC BOOLEAN     mSdRpmh9Ok        = FALSE;
+STATIC BOOLEAN     mSdRpmh6Ok        = FALSE;
+STATIC UINT32      mSdRpmhTcsStatus  = 0;
+STATIC UINT32      mSdRpmhFailedAddr = 0;
+STATIC UINT32      mSdRpmhFailedVal  = 0;
 STATIC UINT8       mSdPowerControl   = 0;
 STATIC UINT32      mSdCmdDbMagic     = 0;
 STATIC UINT32      mSdCmdDbVersion   = 0;
@@ -1295,6 +1326,126 @@ DbyCmdDbProbeSdLdos (
 }
 
 /**
+  Submit one 32-bit write through the APPS_RSC v2 TCS0 transport and wait for
+  the command completion bit. Every wait is bounded; TCS0 is only used when it
+  already reports idle, and it is released again on every exit path.
+**/
+STATIC
+BOOLEAN
+DbyRpmhVrmWriteOne (
+  IN UINT32  Address,
+  IN UINT32  Value
+  )
+{
+  UINT32  Ctl;
+  UINT32  CmdStatus;
+  UINTN   i;
+  UINTN   TcsBase;
+  UINTN   RscBase;
+
+  RscBase = DBY_RSC_DRV2_BASE;
+  TcsBase = RscBase + DBY_RSC_TCS0;
+
+  for (i = 0; i < 100; i++) {
+    mSdRpmhTcsStatus = MmioRead32 (TcsBase + DBY_RSC_TCS_STATUS);
+    if ((mSdRpmhTcsStatus & BIT0) != 0) {
+      break;
+    }
+
+    gBS->Stall (1000);
+  }
+
+  if (i == 100) {
+    mSdRpmhFailedAddr = Address;
+    mSdRpmhFailedVal  = Value;
+    return FALSE;
+  }
+
+  MmioWrite32 (RscBase + DBY_RSC_IRQ_CLEAR, 1);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_CMD0 + 0x00, DBY_RSC_MSGID_WRITE_WAIT);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_CMD0 + 0x04, Address);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_CMD0 + 0x08, Value);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_WAIT_FOR_DONE, 1);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_ENABLED, 1);
+  MemoryFence ();
+
+  Ctl = MmioRead32 (TcsBase + DBY_RSC_TCS_CONTROL);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_CONTROL, Ctl & ~(DBY_RSC_TCS_ACTIVE | DBY_RSC_TCS_TRIGGER));
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_CONTROL, (Ctl & ~DBY_RSC_TCS_TRIGGER) | DBY_RSC_TCS_ACTIVE);
+  MmioWrite32 (
+    TcsBase + DBY_RSC_TCS_CONTROL,
+    (Ctl & ~DBY_RSC_TCS_TRIGGER) | DBY_RSC_TCS_ACTIVE | DBY_RSC_TCS_TRIGGER
+    );
+  MemoryFence ();
+
+  CmdStatus = 0;
+  for (i = 0; i < 100; i++) {
+    CmdStatus = MmioRead32 (TcsBase + DBY_RSC_TCS_CMD0_STATUS);
+    if ((CmdStatus & DBY_RSC_CMD_COMPL) != 0) {
+      break;
+    }
+
+    if ((MmioRead32 (RscBase + DBY_RSC_IRQ_STATUS) & BIT0) != 0) {
+      CmdStatus = MmioRead32 (TcsBase + DBY_RSC_TCS_CMD0_STATUS);
+      break;
+    }
+
+    gBS->Stall (1000);
+  }
+
+  mSdRpmhTcsStatus = MmioRead32 (TcsBase + DBY_RSC_TCS_STATUS);
+  Ctl = MmioRead32 (TcsBase + DBY_RSC_TCS_CONTROL);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_CONTROL, Ctl & ~(DBY_RSC_TCS_ACTIVE | DBY_RSC_TCS_TRIGGER));
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_ENABLED, 0);
+  MmioWrite32 (TcsBase + DBY_RSC_TCS_WAIT_FOR_DONE, 0);
+  MmioWrite32 (RscBase + DBY_RSC_IRQ_CLEAR, 1);
+  MemoryFence ();
+
+  if ((CmdStatus & DBY_RSC_CMD_COMPL) == 0) {
+    mSdRpmhFailedAddr = Address;
+    mSdRpmhFailedVal  = Value;
+    return FALSE;
+  }
+
+  return TRUE;
+}
+
+STATIC
+BOOLEAN
+DbyRpmhEnableSdLdos (
+  VOID
+  )
+{
+  mSdRpmh9Ok        = FALSE;
+  mSdRpmh6Ok        = FALSE;
+  mSdRpmhFailedAddr = 0;
+  mSdRpmhFailedVal  = 0;
+
+  if ((mSdLdoc9Addr == 0) || (mSdLdoc6Addr == 0)) {
+    return FALSE;
+  }
+
+  // Power the card rails at 2.96 V in high-performance mode. The VRM
+  // consumes millivolts, so 2960 is the encoded payload.
+  mSdRpmh9Ok = (BOOLEAN)(
+    DbyRpmhVrmWriteOne (mSdLdoc9Addr + DBY_VRM_REG_VOLTAGE, DBY_SD_LDO_VOLTAGE_MV) &&
+    DbyRpmhVrmWriteOne (mSdLdoc9Addr + DBY_VRM_REG_MODE, DBY_PMIC5_LDO_MODE_HPM) &&
+    DbyRpmhVrmWriteOne (mSdLdoc9Addr + DBY_VRM_REG_ENABLE, 1)
+    );
+  if (!mSdRpmh9Ok) {
+    return FALSE;
+  }
+
+  mSdRpmh6Ok = (BOOLEAN)(
+    DbyRpmhVrmWriteOne (mSdLdoc6Addr + DBY_VRM_REG_VOLTAGE, DBY_SD_LDO_VOLTAGE_MV) &&
+    DbyRpmhVrmWriteOne (mSdLdoc6Addr + DBY_VRM_REG_MODE, DBY_PMIC5_LDO_MODE_HPM) &&
+    DbyRpmhVrmWriteOne (mSdLdoc6Addr + DBY_VRM_REG_ENABLE, 1)
+    );
+
+  return (BOOLEAN)(mSdRpmh9Ok && mSdRpmh6Ok);
+}
+
+/**
   r4 之后硬件侧还差两件事：
     1. SDC2 的 clk/cmd/data 特殊 pingroup 在 0x0F9B7000（NORTH+0xB7000）。
        U-Boot DBY-W09 DT：clk bias-disable + drive 16；cmd/data bias-pull-up + drive 10。
@@ -1425,6 +1576,7 @@ DbyW09SdRawProbe (
   UINTN    PwrSpin;
   UINT32   PendingPwr;
   BOOLEAN  Stable;
+  BOOLEAN  BusAckOk;
 
   // Clear only requests actually pending at entry. Never clear all bits.
   mSdPwrCtlBefore = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
@@ -1471,11 +1623,10 @@ DbyW09SdRawProbe (
     return;
   }
 
-  // On SM8250 v5 the SDHCI power IRQ is a host-to-firmware request. This
-  // recovery firmware has no regulator callback, so when a BUS_ON arrives we
-  // can only acknowledge the request; this does NOT prove the PMIC rails rose.
-  // The caller checks the BUS_ON bit and skips CMD probing unless the request
-  // cleared within the bounded wait below.
+  // On SM8250 v5 the SDHCI power IRQ is a host-to-firmware request. The RPMh
+  // VRM votes above are only sent when the command DB gives real ldoc6/ldoc9
+  // addresses; a successful acknowledgement is therefore tied to completed
+  // TCS transactions, not a blind ACK.
   Pwr = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
   Pwr = (UINT8)((Pwr & (UINT8)~0x0E) | 0x0C | BIT0);
   MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL), Pwr);
@@ -1484,10 +1635,16 @@ DbyW09SdRawProbe (
   gBS->Stall (10000);
 
   mSdPwrCtlFinal = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
-  // ACK only request classes handled by this fixed-3.0V probe. BUS_ON has no
-  // PMIC regulator worker in UEFI, so return BUS_FAIL and do not issue CMD0.
+  BusAckOk = FALSE;
   if ((mSdPwrCtlFinal & DBY_PWRCTL_BUS_ON) != 0) {
-    mSdPwrAck = BIT1;
+    if (mSdRpmh9Ok && mSdRpmh6Ok &&
+        ((mSdPwrCtlFinal & (DBY_PWRCTL_IO_LOW | DBY_PWRCTL_IO_HIGH)) == 0))
+    {
+      mSdPwrAck = (UINT32)(BIT0 | BIT2);
+    } else {
+      mSdPwrAck = BIT1;
+    }
+
     MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CTL), mSdPwrAck);
     PendingPwr = mSdPwrCtlFinal;
     for (PwrSpin = 0; (PwrSpin < 10) && (PendingPwr != 0); PwrSpin++) {
@@ -1496,18 +1653,19 @@ DbyW09SdRawProbe (
       PendingPwr = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
     }
 
-    if (PendingPwr != 0) {
-      mSdPwrCtlFinal = PendingPwr;
+    mSdPwrCtlFinal = PendingPwr;
+    if ((mSdPwrAck != (UINT32)(BIT0 | BIT2)) || (PendingPwr != 0)) {
+      mSdRaw0Status = EFI_NOT_READY;
+      mSdRaw8Status = EFI_NOT_READY;
+      return;
     }
 
-    mSdRaw0Status = EFI_NOT_READY;
-    mSdRaw8Status = EFI_NOT_READY;
-    return;
+    BusAckOk = TRUE;
   }
 
   // For IO voltage changes we also decline; only fixed 3.0V signaling is
   // implemented, with no vqmmc voltage-switch callback.
-  if ((mSdPwrCtlFinal & (DBY_PWRCTL_IO_LOW | DBY_PWRCTL_IO_HIGH)) != 0) {
+  if (!BusAckOk && ((mSdPwrCtlFinal & (DBY_PWRCTL_IO_LOW | DBY_PWRCTL_IO_HIGH)) != 0)) {
     mSdPwrAck = BIT3;
     MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CTL), mSdPwrAck);
     PendingPwr = mSdPwrCtlFinal;
@@ -1525,7 +1683,9 @@ DbyW09SdRawProbe (
     return;
   }
 
-  mSdPwrAck = 0;
+  if (!BusAckOk) {
+    mSdPwrAck = 0;
+  }
 
   mSdRaw0Status = DbyW09SdRawCmd (0, 0, 0, &mSdRaw0Int, NULL);
   mSdRaw8Status = DbyW09SdRawCmd (
@@ -1921,7 +2081,7 @@ DbyW09ClockProbe (
   // ⑨p 硬件侧先补齐：SDC2 pinctrl + PM8150L LDO6/LDO9，然后 400kHz CMD0/CMD8。
   //     这一步放在 SdMmc 启动之前；CMD8 有回 0x1AA 就证明卡、供电、引脚都 OK。
   //
-  CKSAY (L"  [ck] 9p.pins + PMIC protocol presence only; no VREG calls\r\n");
+  CKSAY (L"  [ck] 9p.pins + PMIC protocol presence; RPMh VRM vote\r\n");
   DbyW09PowerAndPins ();
   CKSAY (L"  [ck] 9p.pins done=0x%08x->0x%08x PMIC ver=%d vreg=%d\r\n",
          mSdPinsBefore, mSdPinsAfter,
@@ -1931,6 +2091,11 @@ DbyW09ClockProbe (
          mSdCmdDbMagic, mSdCmdDbVersion,
          mSdLdoc6Addr, mSdLdoc6AuxLen, mSdLdoc6Aux0,
          mSdLdoc9Addr, mSdLdoc9AuxLen, mSdLdoc9Aux0);
+  DbyRpmhEnableSdLdos ();
+  CKSAY (L"  [ck] 9p.rpmh ldoc9=%s ldoc6=%s tcs=0x%08x fail=%08x:%08x\r\n",
+         mSdRpmh9Ok ? L"OK" : L"FAIL",
+         mSdRpmh6Ok ? L"OK" : L"FAIL",
+         mSdRpmhTcsStatus, mSdRpmhFailedAddr, mSdRpmhFailedVal);
   CKSAY (L"  [ck] 9p.pwrctl before=0x%08x cleared=0x%08x final=0x%08x pwr=0x%02x ack=0x%x\r\n",
          mSdPwrCtlBefore, mSdPwrCtlAfterClear, mSdPwrCtlFinal,
          (UINT32)mSdPowerControl, mSdPwrAck);
@@ -2266,6 +2431,18 @@ DbyW09AppendSdSummary (
     mSdConn1,
     mSdConn2,
     mSdConn3
+    );
+  DbyDiagAppend (Line);
+
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"  [sd] RPMH ldoc9=%s ldoc6=%s tcs=0x%08x fail=%08x:%08x\r\n",
+    mSdRpmh9Ok ? L"OK" : L"FAIL",
+    mSdRpmh6Ok ? L"OK" : L"FAIL",
+    mSdRpmhTcsStatus,
+    mSdRpmhFailedAddr,
+    mSdRpmhFailedVal
     );
   DbyDiagAppend (Line);
 
