@@ -1173,6 +1173,18 @@ DbyW09SdRawCmd (
     gBS->Stall (100);
   }
 
+  if (i == CK_SPIN_MAX) {
+    if (IntOut != NULL) {
+      *IntOut = Int;
+    }
+
+    if (RespOut != NULL) {
+      *RespOut = 0;
+    }
+
+    return EFI_TIMEOUT;
+  }
+
   MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_ARGUMENT), Arg);
   MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_TRANSFER_MODE), 0);
   MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_INT_STATUS), 0xFFFFFFFF);
@@ -1209,8 +1221,8 @@ DbyW09SdRawCmd (
   在 SdMmcPciHcDxe 启动前，用 400kHz 直接发 CMD0/CMD8。
   目的：把「卡/供电/引脚」与「EDK2 栈」分开 ——
     · CMD8 回 0x1AA  → 卡在、供电和引脚没问题，问题在 EDK2/驱动；
-    · CMD8 超时      → LDO6/LDO9、pinctrl 或卡槽硬件；
-  测完关 SD clock，SdMmc 自己会再做 reset/init；卡处于 idle 对初始化无害。
+    · CMD8 超时      → 供电、pinctrl、时钟或卡槽硬件仍需区分；
+  测完关 SD clock，SdMmc 自己会再做 reset/init；这一行为尚待真机验证。
 **/
 STATIC
 VOID
