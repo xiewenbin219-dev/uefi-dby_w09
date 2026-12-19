@@ -69,6 +69,9 @@
 #define KEY_TIMEOUT_SEC  60
 #define POLL_STALL_US    50000      /* 50 ms */
 #define DIR_BUF_SIZE     (4 * 1024)
+#define UI_MENU_ROWS     10
+#define UI_LOG_LINES     18
+#define DBY_LOG_SCAN_CODE 0x000C  /* UEFI SCAN_F2 */
 
 /* UniXNU Application 的 FILE_GUID（与 UniXNUPkg/Application/UniXNU/UniXNU.inf 一致） */
 STATIC CONST EFI_GUID  mUniXNUAppFileGuid = {
@@ -86,6 +89,9 @@ STATIC UINTN          mItemCount     = 0;
 /* 诊断用：本次共扫到多少个 SimpleFileSystem handle / 多少个能 OpenVolume */
 STATIC UINTN          mFsHandleCount = 0;
 STATIC UINTN          mFsOpenCount   = 0;
+STATIC BOOLEAN        mShowLogView   = FALSE;
+STATIC UINTN          mMenuPage      = 0;
+STATIC UINTN          mMenuPageCount = 1;
 
 /* 菜单项：mItems[0..mItemCount-1] 是扫到的 EFI；后面是固定项 */
 STATIC CONST CHAR16  *mFixedUniXNU = L"Boot UniXNU (iOS / macOS)";
@@ -2391,22 +2397,117 @@ DbyW09AppendSdSummary (
 
 STATIC
 VOID
+DrawUiHeader (
+  IN CONST CHAR16  *Subtitle
+  )
+{
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n  DBY-W09  |  UEFI BOOT MANAGER\r\n");
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
+  gST->ConOut->OutputString (gST->ConOut, L"  ");
+  gST->ConOut->OutputString (gST->ConOut, Subtitle);
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n");
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+}
+
+STATIC
+VOID
+DrawLogView (
+  VOID
+  )
+{
+  UINTN   Start;
+  UINTN   Pos;
+  UINTN   Len;
+  UINTN   Lines;
+  UINTN   Visible;
+  UINTN   Skip;
+  CHAR16  Saved;
+
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+  gST->ConOut->ClearScreen (gST->ConOut);
+  DrawUiHeader (L"DIAGNOSTICS / FILESYSTEM ROOTS");
+
+  if (mDiagLen == 0) {
+    gST->ConOut->OutputString (gST->ConOut, L"  No diagnostic output was collected.\r\n");
+  } else {
+    Lines = 1;
+    for (Pos = 0; Pos < mDiagLen; Pos++) {
+      if (mDiagText[Pos] == L'\n') {
+        Lines++;
+      }
+    }
+
+    Start = 0;
+    if (Lines > UI_LOG_LINES) {
+      Skip = Lines - UI_LOG_LINES;
+      for (Pos = 0; (Pos < mDiagLen) && (Skip != 0); Pos++) {
+        if (mDiagText[Pos] == L'\n') {
+          Start = Pos + 1;
+          Skip--;
+        }
+      }
+    }
+
+    Pos = Start;
+    Visible = 0;
+    while ((Pos < mDiagLen) && (Visible < UI_LOG_LINES)) {
+      Len = Pos;
+      while ((Len < mDiagLen) && (mDiagText[Len] != L'\n')) {
+        Len++;
+      }
+
+      Saved = mDiagText[Len];
+      mDiagText[Len] = L'\0';
+      if ((Len > Pos) && (mDiagText[Pos] != L'\r')) {
+        gST->ConOut->OutputString (gST->ConOut, L"  ");
+        gST->ConOut->OutputString (gST->ConOut, &mDiagText[Pos]);
+        gST->ConOut->OutputString (gST->ConOut, L"\r\n");
+      }
+
+      mDiagText[Len] = Saved;
+      Pos = Len + 1;
+      Visible++;
+    }
+  }
+
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n  F2 / Backspace / ESC: return to boot menu\r\n");
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+}
+
+STATIC
+VOID
 DrawMenu (
   IN UINTN  Selected
   )
 {
   UINTN   Index;
   UINTN   Total;
+  UINTN   Start;
+  UINTN   End;
   CHAR16  Line[160];
 
   Total = TotalItemCount ();
+  mMenuPageCount = (Total + UI_MENU_ROWS - 1) / UI_MENU_ROWS;
+  if (mMenuPageCount == 0) {
+    mMenuPageCount = 1;
+  }
+
+  mMenuPage = Selected / UI_MENU_ROWS;
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
   gST->ConOut->ClearScreen (gST->ConOut);
 
-  gST->ConOut->OutputString (gST->ConOut, L"\r\n  === DBY-W09 Boot Selector ===\r\n\r\n");
+  DrawUiHeader (L"Select an operating system or utility");
 
-  for (Index = 0; Index < Total; Index++) {
+  Start = mMenuPage * UI_MENU_ROWS;
+  End = Start + UI_MENU_ROWS;
+  if (End > Total) {
+    End = Total;
+  }
+
+  for (Index = Start; Index < End; Index++) {
     if (Index == Selected) {
       gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
     } else {
@@ -2414,22 +2515,24 @@ DrawMenu (
     }
 
     if (Index < mItemCount) {
-      UnicodeSPrint (Line, sizeof (Line), L"  %2d. %-60s\r\n", (UINT32)(Index + 1), mItems[Index].Label);
+      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+                     (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mItems[Index].Label);
     } else if (Index == mItemCount) {
-      UnicodeSPrint (Line, sizeof (Line), L"  %2d. %-60s\r\n", (UINT32)(Index + 1), mFixedUniXNU);
+      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+                     (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedUniXNU);
     } else {
-      UnicodeSPrint (Line, sizeof (Line), L"  %2d. %-60s\r\n", (UINT32)(Index + 1), mFixedExit);
+      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+                     (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedExit);
     }
 
     gST->ConOut->OutputString (gST->ConOut, Line);
   }
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
-  gST->ConOut->OutputString (
-                 gST->ConOut,
-                 L"\r\n  Volume+ / Volume-  : move\r\n"
-                 L"  Power              : confirm\r\n"
-                 );
+  UnicodeSPrint (Line, sizeof (Line), L"\r\n  Page %d/%d  Volume +/-: move  Power/Enter: boot\r\n",
+                 (UINT32)(mMenuPage + 1), (UINT32)mMenuPageCount);
+  gST->ConOut->OutputString (gST->ConOut, Line);
+  gST->ConOut->OutputString (gST->ConOut, L"  F2: diagnostics / TF directory\r\n");
   //
   // 诊断行：即使一个 *.efi 都没扫到，也能看出系统里到底有没有文件系统
   //   FS handles = 3, opened = 2   → 有分区但没 efi 文件
@@ -2448,10 +2551,9 @@ DrawMenu (
   UnicodeSPrint (Line, sizeof (Line), L"  (auto-exit in %d s if idle)\r\n", (UINT32)KEY_TIMEOUT_SEC);
   gST->ConOut->OutputString (gST->ConOut, Line);
 
-  /* 各文件系统的卷标 / 容量 / 根目录清单（缓冲内容，在 ClearScreen 之后才打） */
-  if (mDiagLen > 0) {
-    gST->ConOut->OutputString (gST->ConOut, mDiagText);
-  }
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_DARKGRAY | EFI_BACKGROUND_BLACK);
+  gST->ConOut->OutputString (gST->ConOut, L"  F2 opens diagnostics and discovered filesystem roots.\r\n");
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
 
   //
   // SD 栈的拉起（DbyW09ClockProbe）与 SD 摘要已经在 CollectBootItems() 里、
@@ -2656,6 +2758,17 @@ DbyBootSelectorMain (
       return EFI_SUCCESS;
     }
 
+    if (Key.ScanCode == DBY_LOG_SCAN_CODE) {
+      mShowLogView = TRUE;
+      DrawLogView ();
+      continue;
+    }
+
+    if ((Key.UnicodeChar == CHAR_BACKSPACE) || ((Key.ScanCode == SCAN_ESC) && mShowLogView)) {
+      mShowLogView = FALSE;
+      continue;
+    }
+
     if (Key.ScanCode == SCAN_UP) {
       Selected = (Selected == 0) ? (Total - 1) : (Selected - 1);
       continue;
@@ -2702,6 +2815,17 @@ DbyBootSelectorMain (
     GotKey = WaitForKey (&Key);
     if (!GotKey) {
       return EFI_SUCCESS;
+    }
+
+    if (Key.ScanCode == DBY_LOG_SCAN_CODE) {
+      mShowLogView = TRUE;
+      DrawLogView ();
+      continue;
+    }
+
+    if ((Key.UnicodeChar == CHAR_BACKSPACE) || ((Key.ScanCode == SCAN_ESC) && mShowLogView)) {
+      mShowLogView = FALSE;
+      continue;
     }
 
     if (Key.ScanCode == SCAN_UP) {
