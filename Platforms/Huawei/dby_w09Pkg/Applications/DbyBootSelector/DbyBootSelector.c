@@ -717,13 +717,29 @@ TotalItemCount (
 #define DBY_SDHCI_COMMAND         0x0E
 #define DBY_SDHCI_RESPONSE        0x10
 #define DBY_SDHCI_PRESENT_STATE   0x24
-#define DBY_SDHCI_POWER_CONTROL   0x29
-#define DBY_SDHCI_CLOCK_CONTROL   0x2C
-#define DBY_SDHCI_TIMEOUT_CONTROL 0x2E
-#define DBY_SDHCI_INT_STATUS      0x30
-#define DBY_SDHCI_CAPABILITIES    0x40
-#define DBY_SDHCI_VERSION         0xFE
+#define DBY_SDHCI_HOST_CONTROL       0x28
+#define DBY_SDHCI_POWER_CONTROL      0x29
+#define DBY_SDHCI_CLOCK_CONTROL      0x2C
+#define DBY_SDHCI_TIMEOUT_CONTROL    0x2E
+#define DBY_SDHCI_INT_STATUS         0x30
+#define DBY_SDHCI_NORMAL_INT_ENABLE  0x34
+#define DBY_SDHCI_ERROR_INT_ENABLE   0x36
+#define DBY_SDHCI_NORMAL_INT_SIGNAL  0x38
+#define DBY_SDHCI_ERROR_INT_SIGNAL   0x3A
+#define DBY_SDHCI_CAPABILITIES       0x40
+#define DBY_SDHCI_VERSION            0xFE
 
+#define DBY_SDCC_PWRCTL_STATUS       0x240
+#define DBY_SDCC_PWRCTL_CLEAR        0x248
+#define DBY_SDCC_PWRCTL_CTL          0x24C
+
+#define DBY_PWRCTL_BUS_OFF           BIT0
+#define DBY_PWRCTL_BUS_ON            BIT1
+#define DBY_PWRCTL_IO_LOW            BIT2
+#define DBY_PWRCTL_IO_HIGH           BIT3
+#define DBY_PWRCTL_REQUEST_MASK      0x0FU
+#define DBY_PWRCTL_BUS_FAIL          BIT1
+#define DBY_PWRCTL_IO_FAIL           BIT3
 #define DBY_CBCR_EN               BIT0
 #define DBY_CBCR_OFF              BIT31
 
@@ -800,6 +816,11 @@ STATIC BOOLEAN     mSdPmicVerFound   = FALSE;
 STATIC BOOLEAN     mSdPmicVregFound  = FALSE;
 STATIC UINT32      mSdPinsBefore     = 0;
 STATIC UINT32      mSdPinsAfter      = 0;
+STATIC UINT32      mSdPwrCtlBefore   = 0;
+STATIC UINT32      mSdPwrCtlAfterClear = 0;
+STATIC UINT32      mSdPwrCtlFinal    = 0;
+STATIC UINT32      mSdPwrAck         = 0;
+STATIC UINT8       mSdPowerControl   = 0;
 STATIC EFI_STATUS  mSdRaw0Status     = EFI_NOT_STARTED;
 STATIC EFI_STATUS  mSdRaw8Status     = EFI_NOT_STARTED;
 STATIC UINT32      mSdRaw0Int        = 0;
@@ -1234,7 +1255,28 @@ DbyW09SdRawProbe (
   UINT16   ClkRead;
   UINT8    Pwr;
   UINTN    i;
+  UINTN    PwrSpin;
+  UINT32   PendingPwr;
   BOOLEAN  Stable;
+
+  // Clear only requests actually pending at entry. Never clear all bits and
+  // never fabricate SUCCESS without controlling the rails.
+  mSdPwrCtlBefore = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
+  PendingPwr = mSdPwrCtlBefore;
+  mSdPwrAck = 0;
+  for (PwrSpin = 0; (PwrSpin < 10) && (PendingPwr != 0); PwrSpin++) {
+    MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CLEAR), PendingPwr);
+    gBS->Stall (10);
+    PendingPwr = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
+  }
+
+  mSdPwrCtlAfterClear = PendingPwr;
+  if (mSdPwrCtlAfterClear != 0) {
+    mSdPwrCtlFinal = mSdPwrCtlAfterClear;
+    mSdRaw0Status = EFI_NOT_READY;
+    mSdRaw8Status = EFI_NOT_READY;
+    return;
+  }
 
   MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), 0);
   gBS->Stall (1000);
@@ -1263,11 +1305,43 @@ DbyW09SdRawProbe (
     return;
   }
 
+  // Reproduce a single 3.0V + BUS_ON request like r6, but do not acknowledge
+  // a pending BUS_ON as success: there is no validated VMMC/VQMMC regulator
+  // operation yet. The PWRCTL status tells whether the host requested rails.
   Pwr = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
   Pwr = (UINT8)((Pwr & (UINT8)~0x0E) | 0x0C | BIT0);
   MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL), Pwr);
+  mSdPowerControl = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
   MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_TIMEOUT_CONTROL), 0x0E);
   gBS->Stall (10000);
+
+  mSdPwrCtlFinal = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
+  // No ACK: don't tell the host regulator work succeeded when none was done.
+  if ((mSdPwrCtlFinal & DBY_PWRCTL_BUS_ON) != 0) {
+    mSdPwrAck |= DBY_PWRCTL_BUS_FAIL;
+  }
+
+  if ((mSdPwrCtlFinal & (DBY_PWRCTL_IO_LOW | DBY_PWRCTL_IO_HIGH)) != 0) {
+    mSdPwrAck |= DBY_PWRCTL_IO_FAIL;
+  }
+
+  if (mSdPwrAck != 0) {
+    MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CTL), mSdPwrAck);
+    PendingPwr = mSdPwrCtlFinal;
+    for (PwrSpin = 0; (PwrSpin < 10) && (PendingPwr != 0); PwrSpin++) {
+      MmioWrite32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_CLEAR), PendingPwr);
+      gBS->Stall (10);
+      PendingPwr = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
+    }
+
+    if (PendingPwr != 0) {
+      mSdPwrCtlFinal = PendingPwr;
+    }
+
+    mSdRaw0Status = EFI_NOT_READY;
+    mSdRaw8Status = EFI_NOT_READY;
+    return;
+  }
 
   mSdRaw0Status = DbyW09SdRawCmd (0, 0, 0, &mSdRaw0Int, NULL);
   mSdRaw8Status = DbyW09SdRawCmd (
@@ -1668,6 +1742,9 @@ DbyW09ClockProbe (
   CKSAY (L"  [ck] 9p.pins done=0x%08x->0x%08x PMIC ver=%d vreg=%d\r\n",
          mSdPinsBefore, mSdPinsAfter,
          mSdPmicVerFound ? 1 : 0, mSdPmicVregFound ? 1 : 0);
+  CKSAY (L"  [ck] 9p.pwrctl before=0x%08x cleared=0x%08x final=0x%08x pwr=0x%02x ack=0x%x\r\n",
+         mSdPwrCtlBefore, mSdPwrCtlAfterClear, mSdPwrCtlFinal,
+         (UINT32)mSdPowerControl, mSdPwrAck);
   CKSAY (L"  [ck] 9p.raw probe begin\r\n");
   DbyW09SdRawProbe ();
   CKSAY (L"  [ck] 9p.raw probe done raw0=%r raw8=%r resp=0x%08x\r\n",
@@ -2063,11 +2140,16 @@ DbyW09AppendSdSummary (
   UnicodeSPrint (
     Line,
     sizeof (Line),
-    L"  [sd] PMIC proto ver=%d vreg=%d (presence only); pins=%08x->%08x\r\n",
+    L"  [sd] PMIC proto ver=%d vreg=%d (presence only); pins=%08x->%08x PWRCTL=%08x/%08x/%08x pwr=%02x ack=%x\r\n",
     mSdPmicVerFound ? 1 : 0,
     mSdPmicVregFound ? 1 : 0,
     mSdPinsBefore,
-    mSdPinsAfter
+    mSdPinsAfter,
+    mSdPwrCtlBefore,
+    mSdPwrCtlAfterClear,
+    mSdPwrCtlFinal,
+    (UINT32)mSdPowerControl,
+    mSdPwrAck
     );
   DbyDiagAppend (Line);
 
