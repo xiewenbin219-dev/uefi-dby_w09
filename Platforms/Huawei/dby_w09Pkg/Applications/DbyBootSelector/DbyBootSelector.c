@@ -2399,7 +2399,7 @@ DbyW09AppendSdSummary (
 STATIC
 VOID
 DrawUiHeader (
-  IN CONST CHAR16  *Subtitle
+  IN CHAR16  *Subtitle
   )
 {
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
