@@ -95,6 +95,7 @@ STATIC UINTN          mMenuPageCount = 1;
 
 /* 菜单项：mItems[0..mItemCount-1] 是扫到的 EFI；后面是固定项 */
 STATIC CONST CHAR16  *mFixedUniXNU = L"Boot UniXNU (iOS / macOS)";
+STATIC CONST CHAR16  *mFixedLog    = L"Diagnostics / TF card directory";
 STATIC CONST CHAR16  *mFixedExit   = L"Exit (return to firmware)";
 
 //
@@ -689,7 +690,7 @@ TotalItemCount (
   VOID
   )
 {
-  return mItemCount + 2;      /* + UniXNU + Exit */
+  return mItemCount + 3;      /* + UniXNU + Log + Exit */
 }
 
 /* ================= SDCC2 时钟实时探针 ================= */
@@ -2520,6 +2521,9 @@ DrawMenu (
     } else if (Index == mItemCount) {
       UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedUniXNU);
+    } else if (Index == mItemCount + 1) {
+      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+                     (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedLog);
     } else {
       UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedExit);
@@ -2798,6 +2802,10 @@ DbyBootSelectorMain (
     if (EFI_ERROR (Status)) {
       ShowNotice (L"UniXNU not found in firmware volume. Returning to menu.");
     }
+  } else if (Selected == mItemCount + 1) {
+    mShowLogView = TRUE;
+    DrawLogView ();
+    mShowLogView = FALSE;
   } else {
     return EFI_SUCCESS;
   }
