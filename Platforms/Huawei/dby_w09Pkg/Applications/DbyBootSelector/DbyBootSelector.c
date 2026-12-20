@@ -2604,6 +2604,8 @@ DrawLogView (
   CHAR16  Saved;
   CHAR16  Line[160];
 
+  Lines = 1;
+
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
   gST->ConOut->ClearScreen (gST->ConOut);
   DrawUiHeader (L"DIAGNOSTICS / FILESYSTEM ROOTS");
@@ -2726,6 +2728,12 @@ RunLogView (
     }
   }
 }
+
+STATIC
+BOOLEAN
+WaitForKey (
+  OUT EFI_INPUT_KEY  *Key
+  );
 
 STATIC
 VOID
@@ -2994,7 +3002,6 @@ DbyBootSelectorMain (
   EFI_INPUT_KEY    Key;
   UINTN            Selected;
   UINTN            Total;
-  UINTN            LogPage;
   BOOLEAN          GotKey;
 
   Selected = 0;
