@@ -2255,9 +2255,13 @@ DbyW09ClockProbe (
     UINTN                 BN;
     UINTN                 Bi;
     EFI_BLOCK_IO_PROTOCOL *Bio;
+    EFI_HANDLE           *PassHandles;
+    UINTN                PassCount;
 
     Hdls = NULL;
     HN   = 0;
+    PassHandles = NULL;
+    PassCount = 0;
     if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &HN, &Hdls)) ||
         (Hdls == NULL) || (HN == 0)) {
       CKSAY (L"  [ck]    no NonDisc device handle\r\n");
@@ -2317,6 +2321,10 @@ DbyW09ClockProbe (
         mSdMmcSup   = Sup;
         mSdMmcStart = Started;
         CKSAY (L"  [ck]    SdMmc GUID: Supported=%r Start=%r\r\n", Sup, Started);
+        if (Sup == EFI_ALREADY_STARTED) {
+          mSdMmcStart = EFI_SUCCESS;
+          CKSAY (L"  [ck]    SdMmc is already started; PassThru is expected\r\n");
+        }
         if ((Started == EFI_NOT_STARTED) || (Started == EFI_NOT_READY) || (Started == EFI_NOT_FOUND)) {
           S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
           CKSAY (L"  [ck]    SdMmc retry reconnect -> %r\r\n", S2);
@@ -2330,25 +2338,46 @@ DbyW09ClockProbe (
         CKSAY (L"  [ck]    SdMmc GUID: driver image/DriverBinding NOT FOUND\r\n");
       }
 
+      // SdDxe does not bind to the NonDiscoverable/PciIo controller.  Its
+      // controller is the handle that owns SdMmcPassThru.  The old code used
+      // SdHandle here, so Supported succeeded only accidentally and Start
+      // returned NOT_FOUND.  Enumerate the real PassThru handles and bind
+      // SdDxe on each one.
+      if (!EFI_ERROR (gBS->LocateHandleBuffer (
+                        ByProtocol,
+                        &gEfiSdMmcPassThruProtocolGuid,
+                        NULL,
+                        &PassCount,
+                        &PassHandles
+                        )) && (PassHandles != NULL)) {
+        CKSAY (L"  [ck]    PassThru handles=%d; binding SdDxe on those handles\r\n", (UINT32)PassCount);
+      } else {
+        PassCount = 0;
+      }
+
       //
       // SdDxe：按 PassThru 绑定并产出 BlockIo / 子手柄。
       //
-      if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, SdHandle, &Sup, &Started)) {
+      if ((PassCount > 0) && DbyDirectStartByGuid (&mDbySdDxeFileGuid, PassHandles[0], &Sup, &Started)) {
         mSdDxeFound = TRUE;
         mSdDxeSup   = Sup;
         mSdDxeStart = Started;
         CKSAY (L"  [ck]    SdDxe GUID: Supported=%r Start=%r\r\n", Sup, Started);
         if ((Started == EFI_NOT_STARTED) || (Started == EFI_NOT_READY) || (Started == EFI_NOT_FOUND)) {
-          S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+          S2 = gBS->ConnectController (PassHandles[0], NULL, NULL, TRUE);
           CKSAY (L"  [ck]    SdDxe retry reconnect -> %r\r\n", S2);
-          if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, SdHandle, &Sup, &Started)) {
+          if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, PassHandles[0], &Sup, &Started)) {
             mSdDxeSup   = Sup;
             mSdDxeStart = Started;
             CKSAY (L"  [ck]    SdDxe retry: Supported=%r Start=%r\r\n", Sup, Started);
           }
         }
       } else {
-        CKSAY (L"  [ck]    SdDxe GUID: driver image/DriverBinding NOT FOUND\r\n");
+        CKSAY (L"  [ck]    SdDxe GUID: no SdMmcPassThru controller handle or driver binding\r\n");
+      }
+
+      if (PassHandles != NULL) {
+        FreePool (PassHandles);
       }
 
       mSdGuidDone = TRUE;
