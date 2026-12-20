@@ -873,13 +873,11 @@ STATIC UINT32      mSdRpmhTcsStatus  = 0;
 STATIC UINT32      mSdRpmhFailedAddr = 0;
 STATIC UINT32      mSdRpmhFailedVal  = 0;
 STATIC BOOLEAN     mSdWarmTried      = FALSE;
+STATIC BOOLEAN     mSdWarmCandidate  = FALSE;
 STATIC BOOLEAN     mSdWarmKept       = FALSE;
 STATIC UINT32      mSdWarmPresent    = 0;
 STATIC UINT16      mSdWarmClock      = 0;
 STATIC UINT8       mSdWarmPower      = 0;
-STATIC UINT32      mSdWarmResponse   = 0;
-STATIC EFI_STATUS  mSdWarmCmd13Rca1  = EFI_NOT_STARTED;
-STATIC EFI_STATUS  mSdWarmCmd13Rca2  = EFI_NOT_STARTED;
 STATIC UINT8       mSdPowerControl   = 0;
 STATIC UINT32      mSdCmdDbMagic     = 0;
 STATIC UINT32      mSdCmdDbVersion   = 0;
@@ -1573,68 +1571,55 @@ DbyW09SdRawCmd (
 **/
 STATIC
 VOID
+DbyW09CaptureWarmState (
+  VOID
+  )
+{
+  mSdWarmPresent = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE));
+  mSdWarmClock   = MmioRead16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL));
+  mSdWarmPower   = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
+  mSdWarmCandidate =
+    (BOOLEAN)(((mSdWarmClock & (BIT0 | BIT1 | BIT2)) == (BIT0 | BIT1 | BIT2)) &&
+              ((mSdWarmPower & BIT0) != 0) &&
+              ((mSdWarmPresent & (BIT0 | BIT1)) == 0));
+}
+
+STATIC
+VOID
 DbyW09SdRawProbe (
   VOID
   )
 {
-  UINT16   Clk;
-  UINT16   ClkRead;
-  UINT8    Pwr;
   UINTN    i;
   UINTN    PwrSpin;
   UINT32   PendingPwr;
-  BOOLEAN  Stable;
   BOOLEAN  BusAckOk;
 
   // Warm-handoff experiment: inspect existing state before any PWRCTL clear,
-  // clock write or host reset. If clock+bus power already look live, issue
-  // only CMD13 (RCA 1, then RCA 2). If neither responds, return without
-  // resetting/reconfiguring the controller; preserve the evidence for log view.
+  // clock write or host reset. If clock+bus power already look live, return
+  // without modifying the controller and let the SD DXE stack take over.
   mSdWarmTried = FALSE;
   mSdWarmKept = FALSE;
-  mSdWarmCmd13Rca1 = EFI_NOT_STARTED;
-  mSdWarmCmd13Rca2 = EFI_NOT_STARTED;
-  mSdWarmResponse = 0;
-  mSdWarmPresent = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_PRESENT_STATE));
-  mSdWarmClock = MmioRead16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL));
-  mSdWarmPower = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
+  DbyW09CaptureWarmState ();
 
-  if (((mSdWarmClock & (BIT0 | BIT1 | BIT2)) == (BIT0 | BIT1 | BIT2)) &&
-      ((mSdWarmPower & BIT0) != 0) &&
-      ((mSdWarmPresent & (BIT0 | BIT1)) == 0))
-  {
-    mSdWarmTried = TRUE;
-    mSdWarmCmd13Rca1 = DbyW09SdRawCmd (
-                        13,
-                        1U << 16,
-                        (UINT16)(BIT1 | BIT3 | BIT4),
-                        &mSdRaw0Int,
-                        &mSdWarmResponse
-                        );
-    if (EFI_ERROR (mSdWarmCmd13Rca1)) {
-      mSdWarmCmd13Rca2 = DbyW09SdRawCmd (
-                          13,
-                          2U << 16,
-                          (UINT16)(BIT1 | BIT3 | BIT4),
-                          &mSdRaw8Int,
-                          &mSdWarmResponse
-                          );
-    }
-
-    if (!EFI_ERROR (mSdWarmCmd13Rca1) || !EFI_ERROR (mSdWarmCmd13Rca2)) {
-      mSdWarmKept = TRUE;
-      mSdRaw0Status = mSdWarmCmd13Rca1;
-      mSdRaw8Status = mSdWarmCmd13Rca2;
-      mSdRaw8Resp = mSdWarmResponse;
-      return;
-    }
-
-    // We cannot prove the existing card state, so this attempt deliberately
-    // stops without issuing CMD0 or touching reset/clock/power registers.
-    mSdRaw0Status = mSdWarmCmd13Rca1;
-    mSdRaw8Status = mSdWarmCmd13Rca2;
+  // This app runs before SdMmcPciHcDxe/SdDxe have initialized a card RCA.
+  // If the host's clock and bus-power state are already live, do not clear
+  // SDCC PWRCTL, retune the card clock, or re-vote the rails; leave the
+  // controller exactly as handed to us and let the standard DXE stack issue
+  // CMD0/CMD8. CMD13 is only legal after a card RCA has been assigned, so it
+  // is intentionally not sent from this pre-driver checkpoint.
+  if (mSdWarmCandidate) {
+    mSdWarmKept = TRUE;
+    mSdRaw0Status = EFI_NOT_READY;
+    mSdRaw8Status = EFI_NOT_READY;
     return;
   }
+
+  // A cold clock and/or no bus-power state were observed. Preserve the
+  // existing cold-init flow below; it clears PWRCTL and configures 400 kHz.
+  // Since the hardware condition itself is clear, it does not need CMD13 RCA
+  // probing (the card has not been initialized or assigned an RCA yet).
+    mSdWarmTried = TRUE;
 
   // Clear only requests actually pending at entry. Never clear all bits.
   mSdPwrCtlBefore = MmioRead32 ((UINTN)(DBY_SDHCI_BASE + DBY_SDCC_PWRCTL_STATUS)) & DBY_PWRCTL_REQUEST_MASK;
@@ -1654,40 +1639,10 @@ DbyW09SdRawProbe (
     return;
   }
 
-  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), 0);
-  gBS->Stall (1000);
-
-  Clk = (UINT16)((0x3F << 8) | BIT0);
-  MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), Clk);
-  Stable = FALSE;
-  for (i = 0; i < CK_SPIN_MAX; i++) {
-    ClkRead = MmioRead16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL));
-    if ((ClkRead & BIT1) != 0) {
-      Stable = TRUE;
-      break;
-    }
-
-    gBS->Stall (100);
-  }
-
-  if (Stable) {
-    MmioWrite16 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_CLOCK_CONTROL), (UINT16)(Clk | BIT2));
-  }
-
-  // A failed internal clock is diagnostic only; do not issue commands without it.
-  if (!Stable) {
-    mSdRaw0Status = EFI_TIMEOUT;
-    mSdRaw8Status = EFI_TIMEOUT;
-    return;
-  }
-
   // On SM8250 v5 the SDHCI power IRQ is a host-to-firmware request. The RPMh
   // VRM votes above are only sent when the command DB gives real ldoc6/ldoc9
   // addresses; a successful acknowledgement is therefore tied to completed
   // TCS transactions, not a blind ACK.
-  Pwr = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
-  Pwr = (UINT8)((Pwr & (UINT8)~0x0E) | 0x0C | BIT0);
-  MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL), Pwr);
   mSdPowerControl = MmioRead8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_POWER_CONTROL));
   MmioWrite8 ((UINTN)(DBY_SDHCI_BASE + DBY_SDHCI_TIMEOUT_CONTROL), 0x0E);
   gBS->Stall (10000);
@@ -2149,7 +2104,14 @@ DbyW09ClockProbe (
          mSdCmdDbMagic, mSdCmdDbVersion,
          mSdLdoc6Addr, mSdLdoc6AuxLen, mSdLdoc6Aux0,
          mSdLdoc9Addr, mSdLdoc9AuxLen, mSdLdoc9Aux0);
-  DbyRpmhEnableSdLdos ();
+  DbyW09CaptureWarmState ();
+  if (mSdWarmCandidate) {
+    mSdRpmh9Ok = FALSE;
+    mSdRpmh6Ok = FALSE;
+    CKSAY (L"  [ck] 9p.rpmh skipped: warm host state preserved\r\n");
+  } else {
+    DbyRpmhEnableSdLdos ();
+  }
   CKSAY (L"  [ck] 9p.rpmh ldoc9=%s ldoc6=%s tcs=0x%08x fail=%08x:%08x\r\n",
          mSdRpmh9Ok ? L"OK" : L"FAIL",
          mSdRpmh6Ok ? L"OK" : L"FAIL",
@@ -2495,20 +2457,18 @@ DbyW09AppendSdSummary (
   UnicodeSPrint (
     Line,
     sizeof (Line),
-    L"  [sd] RPMH ldoc9=%s ldoc6=%s tcs=0x%08x fail=%08x:%08x warm=%d kept=%d ps=%08x clk=%04x pwr=%02x CMD13rca1=%r rca2=%r resp=%08x\r\n",
+    L"  [sd] RPMH ldoc9=%s ldoc6=%s tcs=%08x fail=%08x:%08x warm=%d cand=%d kept=%d ps=%08x clk=%04x pwr=%02x\r\n",
     mSdRpmh9Ok ? L"OK" : L"FAIL",
     mSdRpmh6Ok ? L"OK" : L"FAIL",
     mSdRpmhTcsStatus,
     mSdRpmhFailedAddr,
     mSdRpmhFailedVal,
     mSdWarmTried ? 1 : 0,
+    mSdWarmCandidate ? 1 : 0,
     mSdWarmKept ? 1 : 0,
     mSdWarmPresent,
     (UINT32)mSdWarmClock,
-    (UINT32)mSdWarmPower,
-    mSdWarmCmd13Rca1,
-    mSdWarmCmd13Rca2,
-    mSdWarmResponse
+    (UINT32)mSdWarmPower
     );
   DbyDiagAppend (Line);
 
