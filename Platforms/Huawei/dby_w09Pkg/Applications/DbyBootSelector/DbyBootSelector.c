@@ -2353,27 +2353,33 @@ DbyW09ClockProbe (
         CKSAY (L"  [ck]    PassThru handles=%d; binding SdDxe on those handles\r\n", (UINT32)PassCount);
       } else {
         PassCount = 0;
+        CKSAY (L"  [ck]    PassThru handles=0; LocateHandleBuffer failed/missing\r\n");
       }
 
       //
       // SdDxe：按 PassThru 绑定并产出 BlockIo / 子手柄。
       //
-      if ((PassCount > 0) && DbyDirectStartByGuid (&mDbySdDxeFileGuid, PassHandles[0], &Sup, &Started)) {
-        mSdDxeFound = TRUE;
-        mSdDxeSup   = Sup;
-        mSdDxeStart = Started;
-        CKSAY (L"  [ck]    SdDxe GUID: Supported=%r Start=%r\r\n", Sup, Started);
-        if ((Started == EFI_NOT_STARTED) || (Started == EFI_NOT_READY) || (Started == EFI_NOT_FOUND)) {
-          S2 = gBS->ConnectController (PassHandles[0], NULL, NULL, TRUE);
-          CKSAY (L"  [ck]    SdDxe retry reconnect -> %r\r\n", S2);
-          if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, PassHandles[0], &Sup, &Started)) {
+      if (PassCount > 0) {
+        for (Bi = 0; Bi < PassCount; Bi++) {
+          S2 = gBS->ConnectController (PassHandles[Bi], NULL, NULL, TRUE);
+          CKSAY (L"  [ck]    PassThru[%d]=%p Connect->%r\r\n", (UINT32)Bi, PassHandles[Bi], S2);
+          if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, PassHandles[Bi], &Sup, &Started)) {
+            mSdDxeFound = TRUE;
             mSdDxeSup   = Sup;
             mSdDxeStart = Started;
-            CKSAY (L"  [ck]    SdDxe retry: Supported=%r Start=%r\r\n", Sup, Started);
+            CKSAY (L"  [ck]    SdDxe[%d] Supported=%r Start=%r\r\n", (UINT32)Bi, Sup, Started);
+            if (!EFI_ERROR (Started) || (Started == EFI_ALREADY_STARTED)) {
+              break;
+            }
+          } else {
+            CKSAY (L"  [ck]    SdDxe[%d] binding NOT FOUND\r\n", (UINT32)Bi);
           }
         }
+        if (!mSdDxeFound) {
+          CKSAY (L"  [ck]    SdDxe: no PassThru handle accepted\r\n");
+        }
       } else {
-        CKSAY (L"  [ck]    SdDxe GUID: no SdMmcPassThru controller handle or driver binding\r\n");
+        CKSAY (L"  [ck]    SdDxe skipped: no SdMmcPassThru handle\r\n");
       }
 
       if (PassHandles != NULL) {
