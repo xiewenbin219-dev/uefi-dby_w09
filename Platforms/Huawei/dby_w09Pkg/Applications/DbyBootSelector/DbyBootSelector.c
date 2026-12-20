@@ -2589,6 +2589,18 @@ DrawUiHeader (
 }
 
 STATIC
+BOOLEAN
+WaitForKey (
+  OUT EFI_INPUT_KEY  *Key
+  );
+
+STATIC
+VOID
+ShowNotice (
+  IN CONST CHAR16  *Text
+  );
+
+STATIC
 VOID
 DrawLogView (
   IN UINTN  LogPage
@@ -2605,6 +2617,7 @@ DrawLogView (
   CHAR16  Line[160];
 
   Lines = 1;
+  PageCount = 1;
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
   gST->ConOut->ClearScreen (gST->ConOut);
@@ -2728,12 +2741,6 @@ RunLogView (
     }
   }
 }
-
-STATIC
-BOOLEAN
-WaitForKey (
-  OUT EFI_INPUT_KEY  *Key
-  );
 
 STATIC
 VOID
