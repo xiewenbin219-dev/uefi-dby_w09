@@ -2591,7 +2591,7 @@ DrawUiHeader (
 STATIC
 VOID
 DrawLogView (
-  VOID
+  IN UINTN  LogPage
   )
 {
   UINTN   Start;
@@ -2599,6 +2599,7 @@ DrawLogView (
   UINTN   Len;
   UINTN   Lines;
   UINTN   Visible;
+  UINTN   PageCount;
   UINTN   Skip;
   CHAR16  Saved;
 
@@ -2616,14 +2617,21 @@ DrawLogView (
       }
     }
 
+    PageCount = (Lines + UI_LOG_LINES - 1) / UI_LOG_LINES;
+    if (PageCount == 0) {
+      PageCount = 1;
+    }
+
+    if (LogPage >= PageCount) {
+      LogPage = PageCount - 1;
+    }
+
     Start = 0;
-    if (Lines > UI_LOG_LINES) {
-      Skip = Lines - UI_LOG_LINES;
-      for (Pos = 0; (Pos < mDiagLen) && (Skip != 0); Pos++) {
-        if (mDiagText[Pos] == L'\n') {
-          Start = Pos + 1;
-          Skip--;
-        }
+    Skip = LogPage * UI_LOG_LINES;
+    for (Pos = 0; (Pos < mDiagLen) && (Skip != 0); Pos++) {
+      if (mDiagText[Pos] == L'\n') {
+        Start = Pos + 1;
+        Skip--;
       }
     }
 
@@ -2650,8 +2658,72 @@ DrawLogView (
   }
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
-  gST->ConOut->OutputString (gST->ConOut, L"\r\n  F2 / Backspace / ESC: return to boot menu\r\n");
+  UnicodeSPrint (
+    Line,
+    sizeof (Line),
+    L"\r\n  Page %d/%d  Volume +/-: page  Power/Enter/ESC: back to menu\r\n",
+    (UINT32)(LogPage + 1),
+    (UINT32)((Lines + UI_LOG_LINES - 1) / UI_LOG_LINES)
+    );
+  gST->ConOut->OutputString (gST->ConOut, Line);
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
+}
+
+STATIC
+VOID
+RunLogView (
+  VOID
+  )
+{
+  EFI_INPUT_KEY  Key;
+  BOOLEAN        GotKey;
+  UINTN          Lines;
+  UINTN          PageCount;
+  UINTN          Page;
+  UINTN          Pos;
+
+  Lines = 1;
+  for (Pos = 0; Pos < mDiagLen; Pos++) {
+    if (mDiagText[Pos] == L'\n') {
+      Lines++;
+    }
+  }
+
+  PageCount = (Lines + UI_LOG_LINES - 1) / UI_LOG_LINES;
+  if (PageCount == 0) {
+    PageCount = 1;
+  }
+
+  Page = (PageCount > 1) ? PageCount - 1 : 0;
+  for (;;) {
+    DrawLogView (Page);
+    GotKey = WaitForKey (&Key);
+    if (!GotKey) {
+      // Keep the user in the boot selector after the bounded idle timeout.
+      return;
+    }
+
+    if (Key.ScanCode == SCAN_UP) {
+      if (Page > 0) {
+        Page--;
+      }
+      continue;
+    }
+
+    if (Key.ScanCode == SCAN_DOWN) {
+      if (Page + 1 < PageCount) {
+        Page++;
+      }
+      continue;
+    }
+
+    if ((Key.ScanCode == SCAN_ESC) ||
+        (Key.UnicodeChar == CHAR_BACKSPACE) ||
+        (Key.UnicodeChar == CHAR_CARRIAGE_RETURN))
+    {
+      return;
+    }
+  }
 }
 
 STATIC
@@ -2921,6 +2993,7 @@ DbyBootSelectorMain (
   EFI_INPUT_KEY    Key;
   UINTN            Selected;
   UINTN            Total;
+  UINTN            LogPage;
   BOOLEAN          GotKey;
 
   Selected = 0;
@@ -2941,7 +3014,8 @@ DbyBootSelectorMain (
 
     if (Key.ScanCode == DBY_LOG_SCAN_CODE) {
       mShowLogView = TRUE;
-      DrawLogView ();
+      RunLogView ();
+      mShowLogView = FALSE;
       continue;
     }
 
@@ -2981,7 +3055,7 @@ DbyBootSelectorMain (
     }
   } else if (Selected == mItemCount + 1) {
     mShowLogView = TRUE;
-    DrawLogView ();
+    RunLogView ();
     mShowLogView = FALSE;
   } else {
     return EFI_SUCCESS;
@@ -3004,7 +3078,8 @@ DbyBootSelectorMain (
 
     if (Key.ScanCode == DBY_LOG_SCAN_CODE) {
       mShowLogView = TRUE;
-      DrawLogView ();
+      RunLogView ();
+      mShowLogView = FALSE;
       continue;
     }
 
