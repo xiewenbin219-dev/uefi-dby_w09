@@ -1590,7 +1590,6 @@ DbyW09SdRawProbe (
   VOID
   )
 {
-  UINTN    i;
   UINTN    PwrSpin;
   UINT32   PendingPwr;
   BOOLEAN  BusAckOk;
