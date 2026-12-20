@@ -69,7 +69,7 @@
 #define KEY_TIMEOUT_SEC  60
 #define POLL_STALL_US    50000      /* 50 ms */
 #define DIR_BUF_SIZE     (4 * 1024)
-#define UI_MENU_ROWS     10
+#define UI_MENU_ROWS     4
 #define UI_LOG_LINES     18
 #define DBY_LOG_SCAN_CODE 0x000C  /* UEFI SCAN_F2 */
 
@@ -2606,11 +2606,11 @@ DrawUiHeader (
   )
 {
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
-  gST->ConOut->OutputString (gST->ConOut, L"\r\n  DBY-W09  |  UEFI BOOT MANAGER\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n  DBY-W09  |  UEFI BOOT MANAGER\r\n\r\n");
   gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
   gST->ConOut->OutputString (gST->ConOut, L"  ");
   gST->ConOut->OutputString (gST->ConOut, Subtitle);
-  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n\r\n");
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
 }
 
@@ -2779,6 +2779,12 @@ DrawMenu (
   UINTN   Start;
   UINTN   End;
   CHAR16  Line[160];
+  UINTN   Row;
+  UINTN   Col;
+  UINTN   MaxCols;
+  UINTN   MaxRows;
+  UINTN   Pad;
+  UINTN   RowStep;
 
   Total = TotalItemCount ();
   mMenuPageCount = (Total + UI_MENU_ROWS - 1) / UI_MENU_ROWS;
@@ -2799,6 +2805,25 @@ DrawMenu (
     End = Total;
   }
 
+  Row = 8;
+  Col = 2;
+  RowStep = 3;
+  if (!EFI_ERROR (gST->ConOut->QueryMode (gST->ConOut, gST->ConOut->Mode->Mode, &MaxCols, &MaxRows)) &&
+      (MaxRows > 14) && (MaxCols > 48))
+  {
+    Pad = (MaxCols - 48) / 2;
+    Col = Pad;
+    if (End > Start + 1) {
+      RowStep = (MaxRows - 13) / (End - Start - 1);
+      if (RowStep < 2) {
+        RowStep = 2;
+      }
+      if (RowStep > 4) {
+        RowStep = 4;
+      }
+    }
+  }
+
   for (Index = Start; Index < End; Index++) {
     if (Index == Selected) {
       gST->ConOut->SetAttribute (gST->ConOut, EFI_BLACK | EFI_BACKGROUND_LIGHTGRAY);
@@ -2807,24 +2832,26 @@ DrawMenu (
     }
 
     if (Index < mItemCount) {
-      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+      UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mItems[Index].Label);
     } else if (Index == mItemCount) {
-      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+      UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedUniXNU);
     } else if (Index == mItemCount + 1) {
-      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+      UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedLog);
     } else {
-      UnicodeSPrint (Line, sizeof (Line), L"  [%c] %2d. %-48s\r\n",
+      UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedExit);
     }
 
+    gST->ConOut->SetCursorPosition (gST->ConOut, Col, Row);
     gST->ConOut->OutputString (gST->ConOut, Line);
+    Row += RowStep;
   }
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
-  UnicodeSPrint (Line, sizeof (Line), L"\r\n  Page %d/%d  Volume +/-: move  Power/Enter: boot\r\n",
+  UnicodeSPrint (Line, sizeof (Line), L"\r\n\r\n  Page %d/%d  Volume +/-: move  Power/Enter: boot\r\n",
                  (UINT32)(mMenuPage + 1), (UINT32)mMenuPageCount);
   gST->ConOut->OutputString (gST->ConOut, Line);
   gST->ConOut->OutputString (gST->ConOut, L"  F2: diagnostics / TF directory\r\n");
