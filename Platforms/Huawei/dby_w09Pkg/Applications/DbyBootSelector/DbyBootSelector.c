@@ -2602,6 +2602,7 @@ DrawLogView (
   UINTN   PageCount;
   UINTN   Skip;
   CHAR16  Saved;
+  CHAR16  Line[160];
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
   gST->ConOut->ClearScreen (gST->ConOut);
