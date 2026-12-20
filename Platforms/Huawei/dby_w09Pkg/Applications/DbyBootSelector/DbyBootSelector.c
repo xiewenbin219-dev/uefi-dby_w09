@@ -2301,6 +2301,13 @@ DbyW09ClockProbe (
         CKSAY (L"  [ck]    PciIo after direct-start: MISSING (%r)\r\n", S2);
       }
 
+      // NonDiscoverable may have installed PciIo only during the first
+      // connection pass. Give the remaining bindings one clean retry after
+      // PciIo is visible; SdMmcPciHcDxe otherwise reports NOT_STARTED while
+      // its Supported path was evaluated before the host existed.
+      S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+      CKSAY (L"  [ck]    pre-SdMmc reconnect -> %r\r\n", S2);
+
       //
       // SdMmcPciHcDxe：必须在 PciIo 存在后调用；它的 Start 会安装
       // gEfiSdMmcPassThruProtocolGuid，随后 SdDxe 才能 Supported 成功。
@@ -2310,6 +2317,15 @@ DbyW09ClockProbe (
         mSdMmcSup   = Sup;
         mSdMmcStart = Started;
         CKSAY (L"  [ck]    SdMmc GUID: Supported=%r Start=%r\r\n", Sup, Started);
+        if ((Started == EFI_NOT_STARTED) || (Started == EFI_NOT_READY) || (Started == EFI_NOT_FOUND)) {
+          S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+          CKSAY (L"  [ck]    SdMmc retry reconnect -> %r\r\n", S2);
+          if (DbyDirectStartByGuid (&mDbySdMmcFileGuid, SdHandle, &Sup, &Started)) {
+            mSdMmcSup   = Sup;
+            mSdMmcStart = Started;
+            CKSAY (L"  [ck]    SdMmc retry: Supported=%r Start=%r\r\n", Sup, Started);
+          }
+        }
       } else {
         CKSAY (L"  [ck]    SdMmc GUID: driver image/DriverBinding NOT FOUND\r\n");
       }
@@ -2322,6 +2338,15 @@ DbyW09ClockProbe (
         mSdDxeSup   = Sup;
         mSdDxeStart = Started;
         CKSAY (L"  [ck]    SdDxe GUID: Supported=%r Start=%r\r\n", Sup, Started);
+        if ((Started == EFI_NOT_STARTED) || (Started == EFI_NOT_READY) || (Started == EFI_NOT_FOUND)) {
+          S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
+          CKSAY (L"  [ck]    SdDxe retry reconnect -> %r\r\n", S2);
+          if (DbyDirectStartByGuid (&mDbySdDxeFileGuid, SdHandle, &Sup, &Started)) {
+            mSdDxeSup   = Sup;
+            mSdDxeStart = Started;
+            CKSAY (L"  [ck]    SdDxe retry: Supported=%r Start=%r\r\n", Sup, Started);
+          }
+        }
       } else {
         CKSAY (L"  [ck]    SdDxe GUID: driver image/DriverBinding NOT FOUND\r\n");
       }
