@@ -164,6 +164,12 @@
   gEfiMdeModulePkgTokenSpaceGuid.PcdSetupConOutRow|0
 
 [LibraryClasses]
+  # The platform has no IoMmuProtocol. NonDiscoverablePciDeviceDxe calls
+  # IoMmuMap for every DMA map and asserts when the protocol is NULL. Use the
+  # official NULL implementation: the caller already sets DeviceAddress to the
+  # host address (identity mapping) and does not require an I/O page table.
+  IoMmuLib|MdeModulePkg/Library/IoMmuLibNull/IoMmuLibNull.inf
+
   #
   # Memory Libraries
   #
