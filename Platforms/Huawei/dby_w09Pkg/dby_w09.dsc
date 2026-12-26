@@ -216,6 +216,7 @@
   #   写法（同上 PlatformBootManagerLib）换掉 DebugMessage 实例。
   #
   SecurityLockAuditLib|MdeModulePkg/Library/SecurityLockAuditLibNull/SecurityLockAuditLibNull.inf
+  NonDiscoverableDeviceRegistrationLib|MdeModulePkg/Library/NonDiscoverableDeviceRegistrationLib/NonDiscoverableDeviceRegistrationLib.inf
 
 [Components]
   #
@@ -225,6 +226,10 @@
   MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
   MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
   MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+  dby_w09Pkg/Drivers/DbySdccDxe/DbySdccDxe.inf
+  dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf
+  dby_w09Pkg/Drivers/DbyBootRegDxe/DbyBootRegDxe.inf
+  dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf
 
   #
   # Boot Manager 菜单

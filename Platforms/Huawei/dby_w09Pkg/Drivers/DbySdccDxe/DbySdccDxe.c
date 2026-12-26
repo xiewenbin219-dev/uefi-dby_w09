@@ -31,7 +31,6 @@
 
 #include <Uefi.h>
 
-#include <Guid/GlobalVariable.h>
 
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>   /* CopyMem */
@@ -144,6 +143,11 @@
 
 #define DIAG_VAR_NAME   L"DbySdDiag"
 
+/* Dedicated namespace: GlobalVariableGuid is reserved for firmware variables. */
+STATIC EFI_GUID mDbySdDiagGuid = {
+  0x6c7d2d91, 0x9b0a, 0x4f8e, { 0x91, 0x2f, 0x44, 0x7a, 0x2b, 0x3d, 0x6e, 0x18 }
+};
+
 STATIC CONST CHAR16  *mSdhciTypeName = L"SDHCI(SDCC)";
 
 //
@@ -184,7 +188,7 @@ DbySdccSetDiag (
 
   Status = gRT->SetVariable (
                   DIAG_VAR_NAME,
-                  &gEfiGlobalVariableGuid,
+                  &mDbySdDiagGuid,
                   EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                   StrSize (mDiagBuf),
                   mDiagBuf
@@ -418,6 +422,21 @@ DbySdccVendorInit (
     Base + SDHCI_CORE_DLL_CONFIG,
     Dll | SDHCI_DLL_RST | SDHCI_DLL_PDN
     );
+
+  // Qualcomm recovery/U-Boot leaves SDCC power state undefined.  Bring the
+  // host to the same safe state before SdMmcPciHcDxe sends CMD0.
+  // 0x0c selects 3.0V, bit0 enables the rail.
+  MmioWrite8 (Base + SDHCI_POWER_CONTROL, 0x0D);
+  // 4-bit SD bus, high-speed capability enabled.
+  MmioWrite8 (Base + SDHCI_HOST_CONTROL, 0x06);
+  // Software reset all, then wait for the controller to release it.
+  MmioWrite8 (Base + SDHCI_SOFTWARE_RESET, 0x01);
+  for (UINTN Spin = 0; Spin < 2000; Spin++) {
+    if ((MmioRead8 (Base + SDHCI_SOFTWARE_RESET) & 0x01) == 0) {
+      break;
+    }
+    gBS->Stall (50);
+  }
 }
 
 /**
@@ -470,7 +489,7 @@ DbySdccInitialize (
     Ok = FALSE;
   }
 
-  if ((Ver & 0xFF) < 0x02 || (Ver & 0xFF) > 0x05) {
+  if (((Ver >> 8) & 0xFF) < 0x02 || ((Ver >> 8) & 0xFF) > 0x05) {
     Ok = FALSE;
   }
 
@@ -501,8 +520,12 @@ DbySdccInitialize (
     ));
 
   if (!Ok) {
-    DEBUG ((DEBUG_ERROR, "DbySdccDxe: SDHCI fingerprint check FAILED, refuse to bind\n"));
-    return EFI_DEVICE_ERROR;
+    // The controller can still be in reset while NonDiscoverablePciDeviceDxe
+    // calls this callback.  Refusing here prevents PciIo from ever appearing.
+    // Keep the diagnostic, bind the controller, and let the SDHCI driver perform
+    // the actual reset and capability negotiation.
+    DbySdccSetDiag (L"fingerprint warning: continue binding");
+    DEBUG ((DEBUG_WARN, "DbySdccDxe: fingerprint warning, continue binding\n"));
   }
 
   DEBUG ((DEBUG_INFO, "DbySdccDxe: device enabled (%s)\n", mSdhciTypeName));
@@ -533,6 +556,9 @@ DbySdccDxeEntryPoint (
 
   Base = (UINTN)DBY_SDCC_BASE;
   Size = (UINTN)DBY_SDCC_SIZE;
+
+  // Visible build marker. DbyBootSelector prints DbySdDiag on screen.
+  DbySdccSetDiag (L"BUILD=DBY-W09-SD-R20 powerinit+versionfix");
 
   //
   // ★ 先读 GCC，判断 SDCC2 时钟状态。

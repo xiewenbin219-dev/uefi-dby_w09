@@ -148,6 +148,7 @@ class PlatformBuilder (UefiBuilder, BuildSettingsManager):
         self.env.SetValue ("TOOL_CHAIN_TAG", "CLANGPDB", "set default to clangpdb")
         self.env.SetValue ("EMPTY_DRIVE", "FALSE", "Default to false")
         self.env.SetValue ("RUN_TESTS", "FALSE", "Default to false")
+        self.env.SetValue ("DISABLE_DEBUG_MACRO_CHECK", "TRUE", "Host build compatibility")
         self.env.SetValue ("SHUTDOWN_AFTER_RUN", "FALSE", "Default to false")
         self.env.SetValue ("BLD_*_BUILDID_STRING", "Unknown", "Default")
         self.env.SetValue ("BUILDREPORTING", "TRUE", "Enabling build report")

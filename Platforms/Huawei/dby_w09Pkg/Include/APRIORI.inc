@@ -37,7 +37,12 @@ APRIORI DXE {
   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
 
-  INF Binaries/dby_w09/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
+  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+  INF MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
+  INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
+  # DbySdccDxe is started by the post-console SD bring-up path.  Do not put it
+  # in APRIORI: its early MMIO probe can fault before the DBY clocks are ready.
+  # Native SdccDxe disabled: it conflicts with DbySdccDxe.
   INF Binaries/dby_w09/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
 
   INF FatPkg/EnhancedFatDxe/Fat.inf

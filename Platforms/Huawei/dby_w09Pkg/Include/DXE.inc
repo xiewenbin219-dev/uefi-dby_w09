@@ -43,7 +43,13 @@
 
   # XNU loader（UniXNULoader 协议）：RunXnu 靠它引导 payload 卷里的 kernel.macho
   INF DarwinBootPkg/Driver/DarwinBoot.inf
+  INF MdeModulePkg/Bus/Pci/NonDiscoverablePciDeviceDxe/NonDiscoverablePciDeviceDxe.inf
+  INF MdeModulePkg/Bus/Pci/SdMmcPciHcDxe/SdMmcPciHcDxe.inf
+  INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
+  INF dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf
+  INF dby_w09Pkg/Drivers/DbyBootRegDxe/DbyBootRegDxe.inf
+  INF dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf
   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf
   INF FatPkg/EnhancedFatDxe/Fat.inf
   INF MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf
@@ -57,7 +63,7 @@
   INF Binaries/dby_w09/QcomPkg/Drivers/I2CDxe/I2CDxe.inf
   INF Binaries/dby_w09/QcomPkg/Drivers/SPIDxe/SPIDxe.inf
   INF Binaries/dby_w09/QcomPkg/Drivers/SPMIDxe/SPMIDxe.inf
-  INF Binaries/dby_w09/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
+  # INF Binaries/dby_w09/QcomPkg/Drivers/SdccDxe/SdccDxe.inf
   INF Binaries/dby_w09/QcomPkg/Drivers/UFSDxe/UFSDxe.inf
   INF Binaries/dby_w09/QcomPkg/Drivers/TLMMDxe/TLMMDxe.inf
   INF Binaries/dby_w09/QcomPkg/Drivers/FeatureEnablerDxe/FeatureEnablerDxe.inf

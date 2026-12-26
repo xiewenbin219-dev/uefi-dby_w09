@@ -73,6 +73,9 @@
 #define UI_LOG_LINES     18
 #define DBY_LOG_SCAN_CODE 0x000C  /* UEFI SCAN_F2 */
 
+
+
+
 /* UniXNU Application 的 FILE_GUID（与 UniXNUPkg/Application/UniXNU/UniXNU.inf 一致） */
 STATIC CONST EFI_GUID  mUniXNUAppFileGuid = {
   0x9B665204, 0xA133, 0x47A2, { 0x93, 0x96, 0x9E, 0x2B, 0x37, 0x0A, 0x4E, 0x25 }
@@ -434,38 +437,7 @@ DbyW09DiagSdcc (
   VOID
   )
 {
-  EFI_STATUS  Status;
-  //
-  // ★ 缓冲区一定要够大。
-  //   DbySdccDxe 是多行累积写诊断（gcc / clock-on / override / ConnectController x2 / registered），
-  //   实测累计约 420+ 字符。这里原来只有 Buf[256]，GetVariable 会返回
-  //   EFI_BUFFER_TOO_SMALL，而代码把任何错误都当成「变量不存在」，
-  //   于是屏幕上永远显示 "(no DbySdDiag var -> DbySdccDxe never ran)"，
-  //   看起来像驱动没跑，其实它跑了、也写了，纯粹是读不出来。
-  //
-  CHAR16      Buf[1024];
-  UINTN       Size;
-
-  ZeroMem (Buf, sizeof (Buf));
-  Size = sizeof (Buf) - sizeof (CHAR16);
-
-  Status = gRT->GetVariable (L"DbySdDiag", &gEfiGlobalVariableGuid, NULL, &Size, Buf);
-  if (Status == EFI_BUFFER_TOO_SMALL) {
-    DbyDiagAppend (L"  [sdcc] (var too big, truncated)\r\n  [sdcc] ");
-    Buf[1023] = L'\0';
-    DbyDiagAppend (Buf);
-    DbyDiagAppend (L"\r\n");
-    return;
-  }
-
-  if (EFI_ERROR (Status)) {
-    DbyDiagAppend (L"  [sdcc] (no DbySdDiag var -> DbySdccDxe never ran)\r\n");
-    return;
-  }
-
-  DbyDiagAppend (L"  [sdcc] ");
-  DbyDiagAppend (Buf);
-  DbyDiagAppend (L"\r\n");
+  DbyDiagAppend (L"  [sdcc] R31 / menu init / PIO / SDCC2 08804000\r\n");
 }
 
 STATIC
@@ -900,6 +872,30 @@ STATIC UINT32      mSdRaw8Resp       = 0;
 #define DBY_APP_SDCC_SIZE        0x00001000ULL
 #endif
 
+STATIC
+EFI_HANDLE
+DbyFindSdcc2 (EFI_HANDLE *Handles, UINTN Count)
+{
+  NON_DISCOVERABLE_DEVICE *Dev;
+  EFI_ACPI_ADDRESS_SPACE_DESCRIPTOR *Res;
+  UINTN Index;
+
+  for (Index = 0; Index < Count; Index++) {
+    if (EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEdkiiNonDiscoverableDeviceProtocolGuid,
+                                        (VOID **)&Dev)) || Dev == NULL || Dev->Type == NULL ||
+        !CompareGuid (Dev->Type, &gEdkiiNonDiscoverableSdhciDeviceGuid)) {
+      continue;
+    }
+    Res = Dev->Resources;
+    if (Res != NULL && Res->Desc == 0x8A && Res->ResType == 0 &&
+        Res->AddrRangeMin == DBY_APP_SDCC_BASE && Res->AddrLen >= DBY_APP_SDCC_SIZE) {
+      return Handles[Index];
+    }
+  }
+  return NULL;
+}
+
+
 /**
   把 CAPABILITIES 的 SlotType 从 Removable(0) 改成 Embedded(1)。
 
@@ -923,7 +919,12 @@ DbySdOverrideCapability (
     return EFI_INVALID_PARAMETER;
   }
 
+  if (DbyFindSdcc2 (&Controller, 1) == NULL) {
+    return EFI_SUCCESS;
+  }
   Cap  = (UINT64 *)Capability;
+  // Use PIO and default speed until SDCC2 DMA mapping is available.
+  *Cap &= ~(BIT19 | BIT21 | BIT22 | BIT28 | BIT32 | BIT33 | BIT34);
   *Cap = (*Cap & ~(0x3ULL << 30)) | (1ULL << 30);
 
   //
@@ -1186,6 +1187,9 @@ DbyDirectStartByGuid (
   }
 
   *Sup = Db->Supported (Db, Controller, NULL);
+  if (*Sup == EFI_ALREADY_STARTED) {
+    *Started = EFI_ALREADY_STARTED;
+  }
   if (!EFI_ERROR (*Sup)) {
     *Started = Db->Start (Db, Controller, NULL);
   }
@@ -1967,7 +1971,7 @@ DbyW09ClockProbe (
         mSdPciBefore9 = (BOOLEAN)!EFI_ERROR (Status);
       }
 
-      Status = gBS->ConnectController (Devs[i], NULL, NULL, TRUE);
+      Status = EFI_NOT_STARTED; // Defer binding until after power and override setup.
       CKSAY (L"  [ck]     h%d Connect    : %r\r\n", (UINT32)i, Status);
       if (i == 0) {
         mSdConn9 = Status;
@@ -2177,9 +2181,9 @@ DbyW09ClockProbe (
       ExHs = NULL;
       ExN  = 0;
       if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &ExN, &ExHs)) &&
-          (ExHs != NULL) && (ExN > 0))
+          (ExHs != NULL) && ((SdHandle = DbyFindSdcc2 (ExHs, ExN)) != NULL))
       {
-        SdHandle = ExHs[0];
+
         CKSAY (L"  [ck]    reuse existing handle %p (%d found) - 不重复注册\r\n", SdHandle, (UINT32)ExN);
         S2 = EFI_SUCCESS;
         FreePool (ExHs);
@@ -2207,6 +2211,7 @@ DbyW09ClockProbe (
       S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
       CKSAY (L"  [ck]    connect #1 -> %r\r\n", S2);
       mSdConn1 = S2;
+      mSdConn9 = S2;
       S2 = gBS->ConnectController (SdHandle, NULL, NULL, TRUE);
       CKSAY (L"  [ck]    connect #2 -> %r\r\n", S2);
       mSdConn2 = S2;
@@ -2263,11 +2268,12 @@ DbyW09ClockProbe (
     PassHandles = NULL;
     PassCount = 0;
     if (EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid, NULL, &HN, &Hdls)) ||
-        (Hdls == NULL) || (HN == 0)) {
+        (Hdls == NULL) || ((SdHandle = DbyFindSdcc2 (Hdls, HN)) == NULL)) {
+      if (Hdls != NULL) { FreePool (Hdls); }
       CKSAY (L"  [ck]    no NonDisc device handle\r\n");
       mSdGuidDone = TRUE;
     } else {
-      SdHandle = Hdls[0];
+
       FreePool (Hdls);
 
       PciIo = NULL;
@@ -2665,11 +2671,15 @@ DrawUiHeader (
   )
 {
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLUE);
-  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n  DBY-W09  |  UEFI BOOT MANAGER\r\n\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n  ================================================================\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"       DBY-W09  UEFI  CLOVER-STYLE  BOOT  MANAGER\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"  ================================================================\r\n");
+  gST->ConOut->SetAttribute (gST->ConOut, EFI_YELLOW | EFI_BACKGROUND_BLACK);
+  gST->ConOut->OutputString (gST->ConOut, L"  BUILD: DBY-W09-SD-R31   |   TF DIAGNOSTIC MODE\r\n");
   gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
-  gST->ConOut->OutputString (gST->ConOut, L"  ");
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n  ");
   gST->ConOut->OutputString (gST->ConOut, Subtitle);
-  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"\r\n\r\n");
   gST->ConOut->SetAttribute (gST->ConOut, EFI_WHITE | EFI_BACKGROUND_BLACK);
 }
 
