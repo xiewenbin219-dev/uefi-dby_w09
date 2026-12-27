@@ -1,7 +1,7 @@
 #include <Library/MemoryMapLib.h>
 
 //
-// DBY-W09 (Huawei MatePad 11, SM8250 / kona, 6GiB) 内存描述表
+// DBY-W09 (Huawei MatePad 11, SM8250 / kona, 8GiB) 内存描述表
 //
 // 来源：edk2-msm (Renegade) Platform/Oneplus/sm8250/Library/instantnoodlep/
 //       PlatformMemoryMapLib/PlatformMemoryMapLib.c —— 该表是**唯一在 DBY-W09
@@ -60,12 +60,10 @@ gMemoryDescriptor[] = {
   {"UEFI FD",           0xCE000000, 0x02000000, AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK},
 
   //
-  // 0xD0000000 起 0x130000000（到 0x200000000）。
-  // 数值与 Renegade 表**逐字节相同** —— 这一版就是在 DBY-W09 真机上跑通过
-  // 显示与 Shell 的那一版，不在这里做任何"优化"。若日后确认本机是 6GiB，
-  // 再收到 0x180000000（0x0B0000000）也不迟，但必须先有真机 RAM 布局证据。
+  // ABL bootfail_info 实测: ddr_total_size=8192, HwDdrSize=8GB。
+  // 从 0xD0000000 延伸到 0x280000000；保留前段已实机验证的 carveout 布局。
   //
-  {"RAM Partition",     0xD0000000, 0x130000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
+  {"RAM Partition",     0xD0000000, 0x1B0000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM Base",         0x14680000, 0x00040000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},

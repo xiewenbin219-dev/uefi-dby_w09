@@ -162,6 +162,9 @@ def handle_git_patch (submodule_path: Path, patch_name: str, remove: bool) -> bo
         absolute_patch_path
     ]
 
+    if patch_name == "DbyW09-Trace.patch":
+        cmd.append ("--ignore-space-change")
+
     # Append Undo Flag
     if remove:
         cmd.append ("-R")
@@ -485,6 +488,10 @@ def main ():
     # Delete Old Build Files
     cleanup_old_build (ctx.device, ctx.device_model, ctx.cleanup)
 
+    # Remove DBY tracing when switching devices or rebuilding.
+    trace_patch = "DbyW09-Trace.patch"
+    handle_git_patch (MU_BASECORE_PATH, trace_patch, True)
+
     # Remove Mu_Basecore Patches
     for patch_name in ["AsmMacroLib.patch", "Auth-Service.patch", "Boot-Manager.patch", "Timer.patch", "Usb-Bus.patch"]:
         handle_git_patch (MU_BASECORE_PATH, patch_name, True)
@@ -511,6 +518,10 @@ def main ():
         if not handle_git_patch (MU_BASECORE_PATH, patch_name, False):
             logger.error (f"Failed to Apply \"{patch_name}\" Git Patch!")
             sys.exit (1)
+
+    if ctx.device == "dby_w09" and not handle_git_patch (MU_BASECORE_PATH, trace_patch, False):
+        logger.error ("Failed to apply DBY-W09 loader tracing patch")
+        sys.exit (1)
 
     # Compile Device UEFI
     if not compile_uefi (ctx, fd_config, device_script_path):

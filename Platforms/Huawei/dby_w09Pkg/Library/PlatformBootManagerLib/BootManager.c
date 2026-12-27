@@ -677,7 +677,10 @@ DbyW09StartBootSelector (
     Status
     ));
 
-  gBS->UnloadImage (ImageHandle);
+  // StartImage already releases an application on exit.
+  if (ExitData != NULL) {
+    FreePool (ExitData);
+  }
   return Status;
 }
 

@@ -48,6 +48,7 @@
   INF MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
   INF MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf
   INF dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf
+  INF dby_w09Pkg/Drivers/DbySdPolicyDxe/DbySdPolicyDxe.inf
   INF dby_w09Pkg/Drivers/DbyBootRegDxe/DbyBootRegDxe.inf
   INF dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf
   INF MdeModulePkg/Universal/Disk/PartitionDxe/PartitionDxe.inf

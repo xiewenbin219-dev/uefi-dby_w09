@@ -1960,6 +1960,37 @@ DefinitionBlock ("", "DSDT", 2, "QCOMM ", "SM8250 ", 0x00000003)
             }
         }
 
+        /*
+         * Expose the DBY-W09 SDCC2 TF controller to Windows after ExitBootServices.
+         * Windows ARM64 inbox sdbus.inf matches PNP0D40 and QCOM2466.
+         * SDCC2 base/IRQ were read from the device DT: 0x08804000 / GIC SPI 204.
+         * Treat the physically inserted boot card as fixed so this device does not
+         * depend on a GPIO ACPI controller that is not described in this DSDT.
+         */
+        Device (SDC2)
+        {
+            Name (_HID, "PNP0D40")
+            Name (_CID, "QCOM2466")
+            Name (_UID, One)
+            Name (_CCA, Zero)
+            Name (_RMV, Zero)
+            Method (_STA, 0, NotSerialized)
+            {
+                Return (0x0F)
+            }
+            Name (_CRS, ResourceTemplate ()
+            {
+                Memory32Fixed (ReadWrite,
+                    0x08804000,
+                    0x00001000,
+                    )
+                Interrupt (ResourceConsumer, Level, ActiveHigh, Exclusive, , , )
+                {
+                    0x000000CC,
+                }
+            })
+        }
+
         Device (TP01)
         {
             Name (_HID, "DBYT3652")  // _HID: Hardware ID

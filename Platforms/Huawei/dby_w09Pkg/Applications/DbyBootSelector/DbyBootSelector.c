@@ -1,31 +1,11 @@
 /** @file
-  DbyBootSelector —— DBY-W09 独立的 UEFI 启动选择器。
-
-  【它解决什么问题】
-  Mu-Silicium 的 BDS 在本机 BootOrder 为空、EnterBootManager 恒 FALSE，
-  所以在「找不到可启动系统」时只能直接进 UniXNU。本 App 作为一个**独立启动项**
-  提供额外能力：
-
-    1. 扫描所有 SimpleFileSystem（U 盘、TF 卡、内部存储分区）上的 *.efi
-       文件，列成菜单供选择并启动；
-    2. 保留「Boot UniXNU (iOS)」入口 —— 从 FV 取出 UniXNU.efi 直接运行；
-    3. 提供 Exit 返回上一层。
-
-  【防卡死设计 —— 每一层都有硬上限】
-  * 扫描目录深度    <= MAX_SCAN_DEPTH  (3)
-  * 单目录条目数    <= MAX_DIR_ENTRIES (256)
-  * 收集启动项总数  <= MAX_ITEMS       (24)
-  * 路径长度        <= MAX_PATH_LEN    (220)
-  * 按键等待        <= KEY_TIMEOUT_SEC (60s)，超时自动返回
-  * OpenVolume 失败 / Read 失败 → 直接跳过或 break，绝不重试
-  * 启动失败 → 提示 3 秒后回菜单，不 CpuDeadLoop、不 ResetSystem
-
+  DBY-W09 volume browser and EFI launcher.
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
-
 #include <Uefi.h>
 
 #include <Guid/FileInfo.h>
+#include <Guid/EventGroup.h>
 #include <Pi/PiFirmwareFile.h>
 #include <Pi/PiFirmwareVolume.h>   /* EFI_FV_FILE_ATTRIBUTES —— FirmwareVolume2.h 依赖它 */
 
@@ -50,6 +30,7 @@
 #include <Protocol/LoadedImage.h>
 #include <Protocol/SimpleFileSystem.h>
 #include <Guid/FileSystemInfo.h>    /* EFI_FILE_SYSTEM_INFO / SIZE_OF_EFI_FILE_SYSTEM_INFO */
+#include <Protocol/EfiKeypadDevice.h>
 #include <Protocol/SimpleTextIn.h>
 #include <Protocol/SimpleTextOut.h>
 #include <Protocol/DevicePathToText.h>
@@ -63,25 +44,45 @@
 
 /* ---------------- 硬上限 ---------------- */
 #define MAX_ITEMS        24
-#define MAX_PATH_LEN     220
+#define MAX_PATH_LEN     512
+#define BROWSER_BATCH    (MAX_ITEMS - 3)
 #define MAX_SCAN_DEPTH   3
 #define MAX_DIR_ENTRIES  256
 #define KEY_TIMEOUT_SEC  60
 #define POLL_STALL_US    50000      /* 50 ms */
 #define DIR_BUF_SIZE     (4 * 1024)
-#define UI_MENU_ROWS     4
+#define UI_MENU_ROWS     3
 #define UI_LOG_LINES     18
 #define DBY_LOG_SCAN_CODE 0x000C  /* UEFI SCAN_F2 */
 
+#define DBY_PHYFB_SIGNATURE  0x46504244u
+#define DBY_PHYFB_VERSION    1
+typedef struct {
+  UINT32  Signature;
+  UINT32  Version;
+  UINT64  PhysBase;
+  UINT32  PanelW;
+  UINT32  PanelH;
+  UINT32  PitchBytes;
+  UINT32  Rotation;
+  UINT32  LogicalW;
+  UINT32  LogicalH;
+  EFI_STATUS (EFIAPI *SetPhysicalMode)(BOOLEAN Enable);
+} DBY_PHYFB_INFO;
 
-
-
-/* UniXNU Application 的 FILE_GUID（与 UniXNUPkg/Application/UniXNU/UniXNU.inf 一致） */
-STATIC CONST EFI_GUID  mUniXNUAppFileGuid = {
-  0x9B665204, 0xA133, 0x47A2, { 0x93, 0x96, 0x9E, 0x2B, 0x37, 0x0A, 0x4E, 0x25 }
+STATIC EFI_GUID gDbyPhyFbInfoProtocolGuid = {
+  0x124e37b7, 0xca39, 0x4c80, { 0x90, 0x4d, 0xeb, 0x46, 0xbf, 0x58, 0xec, 0xca }
 };
 
+
+
+
+typedef enum {
+  MenuEfi, MenuVolume, MenuFolder, MenuFile, MenuUp, MenuNext, MenuPrev, MenuTooLong
+} MENU_KIND;
+
 typedef struct {
+  MENU_KIND   Kind;
   EFI_HANDLE  FsHandle;
   CHAR16      Path[MAX_PATH_LEN];
   CHAR16      Label[80];
@@ -92,12 +93,11 @@ STATIC UINTN          mItemCount     = 0;
 /* 诊断用：本次共扫到多少个 SimpleFileSystem handle / 多少个能 OpenVolume */
 STATIC UINTN          mFsHandleCount = 0;
 STATIC UINTN          mFsOpenCount   = 0;
-STATIC BOOLEAN        mShowLogView   = FALSE;
+
 STATIC UINTN          mMenuPage      = 0;
 STATIC UINTN          mMenuPageCount = 1;
 
 /* 菜单项：mItems[0..mItemCount-1] 是扫到的 EFI；后面是固定项 */
-STATIC CONST CHAR16  *mFixedUniXNU = L"Boot UniXNU (iOS / macOS)";
 STATIC CONST CHAR16  *mFixedLog    = L"Diagnostics / TF card directory";
 STATIC CONST CHAR16  *mFixedExit   = L"Exit (return to firmware)";
 
@@ -137,6 +137,24 @@ DbyCatStr (
     Src++;
   }
   Dest[i] = L'\0';
+}
+
+STATIC CONST CHAR16  mFallbackPath[] = L"\\EFI\\BOOT\\BOOTAA64.EFI";
+
+STATIC
+BOOLEAN
+IsFallbackPath (CONST CHAR16 *Path)
+{
+  for (UINTN I = 0; I < ARRAY_SIZE (mFallbackPath); I++) {
+    CHAR16 Ch = Path[I];
+    if ((Ch >= L'a') && (Ch <= L'z')) {
+      Ch -= L'a' - L'A';
+    }
+    if (Ch != mFallbackPath[I]) {
+      return FALSE;
+    }
+  }
+  return TRUE;
 }
 
 STATIC
@@ -220,6 +238,10 @@ ScanDirectory (
       break;            /* 读失败或读到头 —— 直接结束，不重试 */
     }
 
+    if (BufSize < SIZE_OF_EFI_FILE_INFO + sizeof (CHAR16) || BufSize > DIR_BUF_SIZE ||
+        ((EFI_FILE_INFO *)Buf)->FileName[(BufSize - SIZE_OF_EFI_FILE_INFO) / sizeof (CHAR16) - 1] != 0) {
+      break;
+    }
     Info = (EFI_FILE_INFO *)Buf;
     if (IsDotEntry (Info->FileName)) {
       continue;
@@ -259,10 +281,19 @@ ScanDirectory (
         continue;
       }
 
+      mItems[mItemCount].Kind = MenuEfi;
       mItems[mItemCount].FsHandle = FsHandle;
       DbyCopyStr (mItems[mItemCount].Path, Prefix);
       DbyCatStr  (mItems[mItemCount].Path, L"\\");
       DbyCatStr  (mItems[mItemCount].Path, Info->FileName);
+
+      if (IsFallbackPath (mItems[mItemCount].Path)) {
+        for (UINTN J = mFsOpenCount; J < mItemCount; J++) {
+          if ((mItems[J].FsHandle == FsHandle) && IsFallbackPath (mItems[J].Path)) {
+            goto NextEntry;
+          }
+        }
+      }
 
       /* 标签：目录末段 + 文件名，太长就截断 */
       UnicodeSPrint (
@@ -274,6 +305,8 @@ ScanDirectory (
 
       mItemCount++;
     }
+NextEntry:
+    continue;
   }
 
   FreePool (Buf);
@@ -296,6 +329,8 @@ ScanDirectory (
 // 直接 OutputString 打出来的东西会被擦掉（踩过一次）。所以这里先攒着，
 // 等 DrawMenu 画完菜单再一次性吐到屏幕上。
 //
+#include "FileBrowser.h"
+
 #define DIAG_TEXT_MAX  6144
 STATIC CHAR16  mDiagText[DIAG_TEXT_MAX];
 STATIC UINTN   mDiagLen = 0;
@@ -437,7 +472,7 @@ DbyW09DiagSdcc (
   VOID
   )
 {
-  DbyDiagAppend (L"  [sdcc] R31 / menu init / PIO / SDCC2 08804000\r\n");
+  DbyDiagAppend (L"  [sdcc] R47 / menu init / PIO / SDCC2 08804000\r\n");
 }
 
 STATIC
@@ -549,6 +584,9 @@ DbyW09DiagBlockIo (
 // 不再重复 install override / 注册设备 / ConnectController。
 //
 STATIC BOOLEAN  mSdStackProbed = FALSE;
+STATIC BOOLEAN  mReusedController = FALSE;
+
+STATIC EFI_HANDLE DbyFindSdcc2 (EFI_HANDLE *Handles, UINTN Count);
 
 STATIC
 VOID
@@ -590,6 +628,16 @@ CollectBootItems (
   //   现在顺序改成：ClockProbe（含 connect 3 次）→ 扫描 FS。
   //
   if (!mSdStackProbed) {
+    EFI_HANDLE *Devices = NULL;
+    UINTN DeviceCount = 0;
+    if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gEdkiiNonDiscoverableDeviceProtocolGuid,
+                                             NULL, &DeviceCount, &Devices))) {
+      mSdStackProbed = (BOOLEAN)(DbyFindSdcc2 (Devices, DeviceCount) != NULL);
+      mReusedController = mSdStackProbed;
+      FreePool (Devices);
+    }
+  }
+  if (!mSdStackProbed) {
     DbyW09ClockProbe ();
     mSdStackProbed = TRUE;
   }
@@ -601,7 +649,11 @@ CollectBootItems (
   DbyW09DiagBlockIo ();
 
   /* 把 SD 栈的关键返回值打进固定摘要（会被 DrawMenu 在 ClearScreen 之后显示） */
-  DbyW09AppendSdSummary ();
+  if (mReusedController) {
+    DbyDiagAppend (L"  [R47] Reusing registered SDCC2; no hardware reset.\r\n");
+  } else {
+    DbyW09AppendSdSummary ();
+  }
   Handles        = NULL;
   Count          = 0;
 
@@ -636,21 +688,42 @@ CollectBootItems (
       continue;         /* 这个分区打不开 —— 跳过，不影响其它 */
     }
 
+    AddVolume (Handles[Index], Root, Index);
     mFsOpenCount++;
     Root->Close (Root);
-
-    /* 先打诊断（自己开/关一次 Root，不影响后面的扫描） */
     DbyW09DiagFs (Index, Fs);
+  }
 
-    /* 再重新开一次做正常扫描 */
-    Root = NULL;
-    Status = Fs->OpenVolume (Fs, &Root);
-    if (EFI_ERROR (Status) || (Root == NULL)) {
+  // Reserve the removable boot paths first, before a large vendor tree
+  // can fill the shortcut list. Keep root handles at their original indices.
+  for (Index = 0; Index < mFsOpenCount && mItemCount < MAX_ITEMS; Index++) {
+    EFI_FILE_PROTOCOL *BootFile;
+
+    Status = gBS->HandleProtocol (mItems[Index].FsHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs);
+    if (EFI_ERROR (Status) || EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
       continue;
     }
 
-    ScanDirectory (Handles[Index], Root, L"", 0);
+    Status = Root->Open (Root, &BootFile, (CHAR16 *)mFallbackPath, EFI_FILE_MODE_READ, 0);
+    if (!EFI_ERROR (Status)) {
+      BootFile->Close (BootFile);
+      mItems[mItemCount].Kind = MenuEfi;
+      mItems[mItemCount].FsHandle = mItems[Index].FsHandle;
+      DbyCopyStr (mItems[mItemCount].Path, mFallbackPath);
+      UnicodeSPrint (mItems[mItemCount].Label, sizeof (mItems[mItemCount].Label), L"%s BOOTAA64", mItems[Index].Label);
+      mItemCount++;
+    }
+
     Root->Close (Root);
+  }
+
+  // Keep all volume roots accessible even when shortcuts fill the menu.
+  for (Index = 0; Index < mFsOpenCount && mItemCount < MAX_ITEMS; Index++) {
+    if (!EFI_ERROR (gBS->HandleProtocol (mItems[Index].FsHandle, &gEfiSimpleFileSystemProtocolGuid,
+                                        (VOID **)&Fs)) && !EFI_ERROR (Fs->OpenVolume (Fs, &Root))) {
+      ScanDirectory (mItems[Index].FsHandle, Root, L"", 0);
+      Root->Close (Root);
+    }
   }
 
   FreePool (Handles);
@@ -662,7 +735,7 @@ TotalItemCount (
   VOID
   )
 {
-  return mItemCount + 3;      /* + UniXNU + Log + Exit */
+  return mItemCount + (mVolume == NULL ? 2 : 0);      /* Log + Exit */
 }
 
 /* ================= SDCC2 时钟实时探针 ================= */
@@ -895,53 +968,6 @@ DbyFindSdcc2 (EFI_HANDLE *Handles, UINTN Count)
   return NULL;
 }
 
-
-/**
-  把 CAPABILITIES 的 SlotType 从 Removable(0) 改成 Embedded(1)。
-
-  DBY-W09 的卡检测走 GPIO 77，那根线没接到 SDHCI 的卡检测输入上，所以
-  PRESENT_STATE bit16 恒为 0。SdMmcPciHcDxe 只有 SlotType==Removable 时才做
-  CardDetect 检查，改成 Embedded 就整块跳过，直接发 CMD0/CMD8 由应答定成败。
-**/
-STATIC
-EFI_STATUS
-EFIAPI
-DbySdOverrideCapability (
-  IN     EFI_HANDLE  Controller,
-  IN     UINT8       Slot,
-  IN OUT VOID        *Capability,
-  IN OUT UINT32      *BaseClkFreq
-  )
-{
-  UINT64  *Cap;
-
-  if (Capability == NULL) {
-    return EFI_INVALID_PARAMETER;
-  }
-
-  if (DbyFindSdcc2 (&Controller, 1) == NULL) {
-    return EFI_SUCCESS;
-  }
-  Cap  = (UINT64 *)Capability;
-  // Use PIO and default speed until SDCC2 DMA mapping is available.
-  *Cap &= ~(BIT19 | BIT21 | BIT22 | BIT28 | BIT32 | BIT33 | BIT34);
-  *Cap = (*Cap & ~(0x3ULL << 30)) | (1ULL << 30);
-
-  //
-  // 与 U-Boot/Linux msm_sdhci 对齐（硬件 CAP=0x3029c8b2，电压/8bit 全 0）：
-  //   bit25 Voltage30=1（EDK2 选 3.0V，PowerControl=0x0C|ON）
-  //   bit18 BusWidth8=1（U-Boot 的 SDHCI_CAN_DO_8BIT；SD 仍只用 4-bit）
-  //   BaseClkFreq=50MHz：DbySdccDxe 把 GCC RCG 固定到 50MHz；
-  //   不覆盖的话 EDK2 会用硬件 CAP 里的 200MHz 算分频（差 4 倍）。
-  //
-  *Cap &= ~((1ULL << 24) | (1ULL << 26) | (0xFFULL << 8));
-  *Cap |=  (1ULL << 25) | (1ULL << 18) | (50ULL << 8);
-  if (BaseClkFreq != NULL) {
-    *BaseClkFreq = 50;
-  }
-
-  return EFI_SUCCESS;
-}
 
 /**
   设备被绑定时执行。此时 MMIO 已由 NonDiscoverablePciDeviceDxe 映射好，
@@ -2145,20 +2171,8 @@ DbyW09ClockProbe (
     EFI_HANDLE           SdHandle;
     EFI_STATUS           S2;
     VOID                *P2;
-    STATIC EDKII_SD_MMC_OVERRIDE  Ov;
-    STATIC EFI_HANDLE             OvHandle = NULL;
-
-    Ov.Version     = 1;
-    Ov.Capability  = DbySdOverrideCapability;
-    Ov.NotifyPhase = NULL;
-
-    S2 = gBS->InstallProtocolInterface (
-                &OvHandle,
-                &gEdkiiSdMmcOverrideProtocolGuid,
-                EFI_NATIVE_INTERFACE,
-                &Ov
-                );
-    CKSAY (L"  [ck]    override install -> %r\r\n", S2);
+    S2 = gBS->LocateProtocol (&gEdkiiSdMmcOverrideProtocolGuid, NULL, &P2);
+    CKSAY (L"  [ck]    resident SD policy -> %r\r\n", S2);
     mSdOvDone = (BOOLEAN)!EFI_ERROR (S2);
 
     //
@@ -2193,15 +2207,20 @@ DbyW09ClockProbe (
         }
 
         CKSAY (L"  [ck]    no existing device, register a new one\r\n");
-        S2 = RegisterNonDiscoverableMmioDevice (
+        // Validate while the menu still owns the probe. Registered handles
+        // outlive this application and must never point into its image.
+        S2 = DbySdDeviceInitialize (NULL);
+        if (!EFI_ERROR (S2)) {
+          S2 = RegisterNonDiscoverableMmioDevice (
                NonDiscoverableDeviceTypeSdhci,
                NonDiscoverableDeviceDmaTypeNonCoherent,
-               DbySdDeviceInitialize,
+               NULL,
                &SdHandle,
                1,
                DBY_APP_SDCC_BASE,
                DBY_APP_SDCC_SIZE
                );
+        }
       }
     }
     CKSAY (L"  [ck]    register -> %r  handle=%p\r\n", S2, SdHandle);
@@ -2664,6 +2683,8 @@ DbyW09AppendSdSummary (
   DbyDiagAppend (L"  =====================\r\n");
 }
 
+#include "BootGraphics.h"
+
 STATIC
 VOID
 DrawUiHeader (
@@ -2675,7 +2696,7 @@ DrawUiHeader (
   gST->ConOut->OutputString (gST->ConOut, L"       DBY-W09  UEFI  CLOVER-STYLE  BOOT  MANAGER\r\n");
   gST->ConOut->OutputString (gST->ConOut, L"  ================================================================\r\n");
   gST->ConOut->SetAttribute (gST->ConOut, EFI_YELLOW | EFI_BACKGROUND_BLACK);
-  gST->ConOut->OutputString (gST->ConOut, L"  BUILD: DBY-W09-SD-R31   |   TF DIAGNOSTIC MODE\r\n");
+  gST->ConOut->OutputString (gST->ConOut, L"  BUILD: DBY-W09-SD-R47   |   TF DIAGNOSTIC MODE\r\n");
   gST->ConOut->SetAttribute (gST->ConOut, EFI_LIGHTGRAY | EFI_BACKGROUND_BLACK);
   gST->ConOut->OutputString (gST->ConOut, L"\r\n  ");
   gST->ConOut->OutputString (gST->ConOut, Subtitle);
@@ -2710,6 +2731,13 @@ DrawLogView (
   UINTN   Skip;
   CHAR16  Saved;
   CHAR16  Line[160];
+
+  if (BeginFrame ()) {
+    LogPages (LogPage, TRUE);
+    if (PresentFrame ()) {
+      return;
+    }
+  }
 
   Lines = 1;
   PageCount = 1;
@@ -2805,7 +2833,12 @@ RunLogView (
     PageCount = 1;
   }
 
-  Page = (PageCount > 1) ? PageCount - 1 : 0;
+  if (BeginFrame ()) {
+    FreePool (mCanvas);
+    mCanvas = NULL;
+    PageCount = LogPages (0, FALSE);
+  }
+  Page = 0;
   for (;;) {
     DrawLogView (Page);
     GotKey = WaitForKey (&Key);
@@ -2854,6 +2887,10 @@ DrawMenu (
   UINTN   MaxRows;
   UINTN   Pad;
   UINTN   RowStep;
+
+  if (GraphicalMenu (Selected)) {
+    return;
+  }
 
   Total = TotalItemCount ();
   mMenuPageCount = (Total + UI_MENU_ROWS - 1) / UI_MENU_ROWS;
@@ -2905,9 +2942,6 @@ DrawMenu (
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mItems[Index].Label);
     } else if (Index == mItemCount) {
       UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
-                     (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedUniXNU);
-    } else if (Index == mItemCount + 1) {
-      UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
                      (Index == Selected) ? L'>' : L' ', (UINT32)(Index + 1), mFixedLog);
     } else {
       UnicodeSPrint (Line, sizeof (Line), L"[%c] %2d. %-40s\r\n",
@@ -2939,7 +2973,7 @@ DrawMenu (
     );
   gST->ConOut->OutputString (gST->ConOut, Line);
 
-  UnicodeSPrint (Line, sizeof (Line), L"  (auto-exit in %d s if idle)\r\n", (UINT32)KEY_TIMEOUT_SEC);
+  UnicodeSPrint (Line, sizeof (Line), L"  R47  %s  %s\r\n", mLastInput, mVolume ? mDirectory : L"Volumes");
   gST->ConOut->OutputString (gST->ConOut, Line);
 
   gST->ConOut->SetAttribute (gST->ConOut, EFI_DARKGRAY | EFI_BACKGROUND_BLACK);
@@ -2956,118 +2990,119 @@ DrawMenu (
 /**
   等待一次按键。返回 TRUE 表示拿到按键，FALSE 表示超时。
  */
+// The keypad controller can exist without being connected to ConSplitter.
+STATIC EFI_SIMPLE_TEXT_INPUT_PROTOCOL *mPad;
+STATIC EFI_EVENT mPoll;
+STATIC KEYPAD_DEVICE_PROTOCOL *mRawPad;
+STATIC EFI_INPUT_KEY mPending;
+
+STATIC
+VOID
+EFIAPI
+QueuePadKey (KEYPAD_RETURN_API *Api, EFI_KEY_DATA *Data)
+{
+  if (mPending.ScanCode == SCAN_NULL && mPending.UnicodeChar == CHAR_NULL) {
+    mPending = Data->Key;
+  }
+}
+
+STATIC
+VOID
+BindInput (VOID)
+{
+  EFI_HANDLE *Handles = NULL;
+  UINTN Count = 0;
+  UINTN Index;
+  EFI_INPUT_KEY Discard;
+
+  mPad = NULL;
+  mRawPad = NULL;
+  ZeroMem (&mPending, sizeof (mPending));
+  if (!EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &gKeypadDeviceProtocolGuid, NULL, &Count, &Handles))) {
+    for (Index = 0; Index < Count; Index++) {
+      gBS->ConnectController (Handles[Index], NULL, NULL, FALSE);
+      if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiSimpleTextInProtocolGuid, (VOID **)&mPad))) {
+        break;
+      }
+    }
+    FreePool (Handles);
+    if (mPad == NULL) {
+      gBS->LocateProtocol (&gKeypadDeviceProtocolGuid, NULL, (VOID **)&mRawPad);
+    }
+  }
+
+  if (mPad != NULL) {
+    mPad->Reset (mPad, FALSE);
+  } else if (mRawPad != NULL) {
+    mRawPad->Reset (mRawPad);
+  }
+
+  // Drain the press that opened the application, with a bounded queue flush.
+  for (Index = 0; Index < 32; Index++) {
+    if ((mPad == NULL || EFI_ERROR (mPad->ReadKeyStroke (mPad, &Discard))) &&
+        EFI_ERROR (gST->ConIn->ReadKeyStroke (gST->ConIn, &Discard))) {
+      break;
+    }
+  }
+  UnicodeSPrint (mLastInput, sizeof (mLastInput), L"%s", mPad ? L"Keypad" : (mRawPad ? L"Raw pad" : L"ConIn"));
+}
+
 STATIC
 BOOLEAN
 WaitForKey (
-  OUT EFI_INPUT_KEY  *Key
+  OUT EFI_INPUT_KEY *Key
   )
 {
-  EFI_STATUS  Status;
-  UINTN       ElapsedMs;
+  EFI_EVENT Events[3];
+  UINTN Count = 0;
+  UINTN EventIndex;
+  CONST CHAR16 *Source;
+  UINTN Poll;
+  EFI_STATUS Status;
+  STATIC KEYPAD_RETURN_API Api = { QueuePadKey };
 
-  ElapsedMs = 0;
-
-  while (ElapsedMs < KEY_TIMEOUT_SEC * 1000) {
-    Status = gST->ConIn->ReadKeyStroke (gST->ConIn, Key);
-    if (!EFI_ERROR (Status)) {
+  if (mPad != NULL && mPad->WaitForKey != NULL) {
+    Events[Count++] = mPad->WaitForKey;
+  }
+  if (gST->ConIn->WaitForKey != NULL && (Count == 0 || Events[0] != gST->ConIn->WaitForKey)) {
+    Events[Count++] = gST->ConIn->WaitForKey;
+  }
+  if (mPoll != NULL) {
+    Events[Count++] = mPoll;
+  }
+  for (Poll = 0; Poll < KEY_TIMEOUT_SEC * 1000000 / POLL_STALL_US; Poll++) {
+    ZeroMem (Key, sizeof (*Key));
+    if (mRawPad != NULL) {
+      mRawPad->GetKeys (mRawPad, &Api, POLL_STALL_US * 1000ULL);
+      *Key = mPending;
+      ZeroMem (&mPending, sizeof (mPending));
+    }
+    Source = L"Raw";
+    if (Key->ScanCode == 0 && Key->UnicodeChar == 0) {
+      Source = L"Pad";
+      Status = mPad != NULL ? mPad->ReadKeyStroke (mPad, Key) : EFI_NOT_READY;
+      if (EFI_ERROR (Status)) {
+        Source = L"ConIn";
+        Status = gST->ConIn->ReadKeyStroke (gST->ConIn, Key);
+        if (EFI_ERROR (Status)) {
+          ZeroMem (Key, sizeof (*Key));
+        }
+      }
+    }
+    if (Key->ScanCode != 0 || Key->UnicodeChar != 0) {
+      if (Key->UnicodeChar == CHAR_LINEFEED) {
+        Key->UnicodeChar = CHAR_CARRIAGE_RETURN;
+      }
+      UnicodeSPrint (mLastInput, sizeof (mLastInput), L"%s %02x/%02x",
+                     Source,
+                     (UINT32)Key->ScanCode, (UINT32)Key->UnicodeChar);
       return TRUE;
     }
-
-    gBS->Stall (POLL_STALL_US);
-    ElapsedMs += POLL_STALL_US / 1000;
+    if (mPoll == NULL || EFI_ERROR (gBS->WaitForEvent (Count, Events, &EventIndex))) {
+      gBS->Stall (POLL_STALL_US);
+    }
   }
-
   return FALSE;
-}
-
-/**
-  从 FV 里取出 UniXNU.efi 并启动。
- */
-STATIC
-EFI_STATUS
-LaunchUniXNU (
-  IN EFI_HANDLE  AppImageHandle
-  )
-{
-  EFI_STATUS                     Status;
-  EFI_HANDLE                    *Handles;
-  UINTN                          Count;
-  UINTN                          Index;
-  EFI_FIRMWARE_VOLUME2_PROTOCOL *Fv;
-  UINTN                          Size;
-  VOID                          *Buffer;
-  VOID                          *ImageBuffer;
-  EFI_HANDLE                     ImageHandle;
-  UINT32                         AuthenticationStatus;
-
-  Handles = NULL;
-  Count   = 0;
-
-  Status = gBS->LocateHandleBuffer (
-                  ByProtocol,
-                  &gEfiFirmwareVolume2ProtocolGuid,
-                  NULL,
-                  &Count,
-                  &Handles
-                  );
-  if (EFI_ERROR (Status) || (Handles == NULL)) {
-    return Status;
-  }
-
-  Status = EFI_NOT_FOUND;
-
-  for (Index = 0; Index < Count; Index++) {
-    Fv = NULL;
-    Status = gBS->HandleProtocol (
-                    Handles[Index],
-                    &gEfiFirmwareVolume2ProtocolGuid,
-                    (VOID **)&Fv
-                    );
-    if (EFI_ERROR (Status) || (Fv == NULL)) {
-      continue;
-    }
-
-    Buffer = NULL;
-    Size   = 0;
-    Status = Fv->ReadSection (
-                   Fv,
-                   &mUniXNUAppFileGuid,
-                   EFI_SECTION_PE32,
-                   0,
-                   &Buffer,
-                   &Size,
-                   &AuthenticationStatus
-                   );
-    if (EFI_ERROR (Status) || (Buffer == NULL) || (Size == 0)) {
-      continue;
-    }
-
-    ImageBuffer = AllocatePool (Size);
-    if (ImageBuffer == NULL) {
-      FreePool (Buffer);
-      Status = EFI_OUT_OF_RESOURCES;
-      break;
-    }
-
-    CopyMem (ImageBuffer, Buffer, Size);
-    FreePool (Buffer);
-
-    ImageHandle = NULL;
-    Status      = gBS->LoadImage (TRUE, AppImageHandle, NULL, ImageBuffer, Size, &ImageHandle);
-    if (EFI_ERROR (Status)) {
-      FreePool (ImageBuffer);
-      continue;
-    }
-
-    gBS->StartImage (ImageHandle, NULL, NULL);
-    gBS->UnloadImage (ImageHandle);
-    FreePool (ImageBuffer);
-    Status = EFI_SUCCESS;
-    break;
-  }
-
-  FreePool (Handles);
-  return Status;
 }
 
 /**
@@ -3081,8 +3116,11 @@ LaunchFileItem (
   )
 {
   EFI_STATUS                Status;
+  EFI_STATUS                VideoStatus;
+  EFI_STATUS                RestoreVideoStatus;
   EFI_DEVICE_PATH_PROTOCOL  *Dp;
   EFI_HANDLE                ImageHandle;
+  DBY_PHYFB_INFO            *PhyFb;
 
   if (Index >= mItemCount) {
     return EFI_INVALID_PARAMETER;
@@ -3093,18 +3131,65 @@ LaunchFileItem (
     return EFI_OUT_OF_RESOURCES;
   }
 
+  gST->ConOut->EnableCursor (gST->ConOut, TRUE);
+  gST->ConOut->ClearScreen (gST->ConOut);
+  Print (L"R47  [1] LoadImage  %s\r\n", mItems[Index].Path);
+  // This menu runs directly from UnableToBoot, outside BmBoot's OS handoff.
+  EfiEventGroupSignal (&gEfiEventPreReadyToBootGuid);
+  EfiSignalEventReadyToBoot ();
   ImageHandle = NULL;
-  Status      = gBS->LoadImage (TRUE, AppImageHandle, Dp, NULL, 0, &ImageHandle);
+  Status = gBS->LoadImage (TRUE, AppImageHandle, Dp, NULL, 0, &ImageHandle);
   FreePool (Dp);
-
+  Print (L"LoadImage returned %r (0x%lx)\r\n", Status, (UINT64)Status);
   if (EFI_ERROR (Status)) {
+    if (ImageHandle != NULL) {
+      gBS->UnloadImage (ImageHandle);
+    }
     return Status;
   }
 
-  gBS->StartImage (ImageHandle, NULL, NULL);
-  gBS->UnloadImage (ImageHandle);
+  EFI_LOADED_IMAGE_PROTOCOL *Loaded;
+  EFI_STATUS WatchdogStatus;
 
-  return EFI_SUCCESS;
+  Status = gBS->HandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&Loaded);
+  if (EFI_ERROR (Status)) {
+    Print (L"LoadedImage protocol: %r\r\n", Status);
+    gBS->UnloadImage (ImageHandle);
+    return Status;
+  }
+
+  Print (L"Base %p  Size 0x%lx\r\n", Loaded->ImageBase, Loaded->ImageSize);
+  WatchdogStatus = gBS->SetWatchdogTimer (900, 0, 0, NULL);
+  Print (L"R47  [2] Watchdog 900s: %r\r\n", WatchdogStatus);
+  // Windows and other EFI loaders need GOP to expose the real scanout buffer
+  // with native panel geometry across ExitBootServices. The menu's rotated
+  // shadow buffer is only valid while this firmware's blit/rotate path runs.
+  VideoStatus = gBS->LocateProtocol (&gDbyPhyFbInfoProtocolGuid, NULL, (VOID **)&PhyFb);
+  if (!EFI_ERROR (VideoStatus) && (PhyFb->Signature == DBY_PHYFB_SIGNATURE) &&
+      (PhyFb->Version == DBY_PHYFB_VERSION) && (PhyFb->SetPhysicalMode != NULL)) {
+    VideoStatus = PhyFb->SetPhysicalMode (TRUE);
+  }
+  Print (L"GOP native scanout handoff: %r\r\n", VideoStatus);
+  if (EFI_ERROR (VideoStatus)) {
+    Print (L"Physical GOP handoff unavailable; keeping current GOP mode\r\n");
+  }
+  Print (L"R47  Entering EFI image\r\n");
+  Status = gBS->StartImage (ImageHandle, NULL, NULL);
+  // A successful EBS transfers control and never returns here. If the child
+  // EFI application exits normally, restore the selector's rotated GOP mode.
+  RestoreVideoStatus = gBS->LocateProtocol (&gDbyPhyFbInfoProtocolGuid, NULL, (VOID **)&PhyFb);
+  if (!EFI_ERROR (RestoreVideoStatus) && (PhyFb->Signature == DBY_PHYFB_SIGNATURE) &&
+      (PhyFb->SetPhysicalMode != NULL)) {
+    PhyFb->SetPhysicalMode (FALSE);
+  }
+  if (!EFI_ERROR (WatchdogStatus)) {
+    gBS->SetWatchdogTimer (0, 0, 0, NULL);
+  }
+
+  // DXE releases applications on exit. A resident driver owns its image.
+  gST->ConOut->EnableCursor (gST->ConOut, TRUE);
+  Print (L"\r\nR47  [3] StartImage returned %r (0x%lx)\r\n", Status, (UINT64)Status);
+  return Status;
 }
 
 STATIC
@@ -3136,109 +3221,95 @@ DbyBootSelectorMain (
   Selected = 0;
 
   /* 扫一次。任何失败都只是"没扫到东西"，不会阻塞菜单 */
-  CollectBootItems ();
-
-  Total = TotalItemCount ();
-
-  for ( ; ; ) {
-    DrawMenu (Selected);
-
-    GotKey = WaitForKey (&Key);
-    if (!GotKey) {
-      /* 空闲超时 —— 安全退出，交回固件 */
-      return EFI_SUCCESS;
-    }
-
-    if (Key.ScanCode == DBY_LOG_SCAN_CODE) {
-      mShowLogView = TRUE;
-      RunLogView ();
-      mShowLogView = FALSE;
-      continue;
-    }
-
-    if ((Key.UnicodeChar == CHAR_BACKSPACE) || ((Key.ScanCode == SCAN_ESC) && mShowLogView)) {
-      mShowLogView = FALSE;
-      continue;
-    }
-
-    if (Key.ScanCode == SCAN_UP) {
-      Selected = (Selected == 0) ? (Total - 1) : (Selected - 1);
-      continue;
-    }
-
-    if (Key.ScanCode == SCAN_DOWN) {
-      Selected = (Selected + 1) % Total;
-      continue;
-    }
-
-    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.ScanCode == SCAN_ESC)) {
-      break;
-    }
-  }
-
-  if ((Key.ScanCode == SCAN_ESC) && (Key.UnicodeChar == CHAR_NULL)) {
-    return EFI_SUCCESS;
-  }
-
-  if (Selected < mItemCount) {
-    Status = LaunchFileItem (ImageHandle, Selected);
-    if (EFI_ERROR (Status)) {
-      ShowNotice (L"Failed to launch that EFI image. Returning to menu.");
-    }
-  } else if (Selected == mItemCount) {
-    Status = LaunchUniXNU (ImageHandle);
-    if (EFI_ERROR (Status)) {
-      ShowNotice (L"UniXNU not found in firmware volume. Returning to menu.");
-    }
-  } else if (Selected == mItemCount + 1) {
-    mShowLogView = TRUE;
-    RunLogView ();
-    mShowLogView = FALSE;
-  } else {
-    return EFI_SUCCESS;
-  }
-
-  /* 启动返回后重新扫描并回到菜单（不退出、不死循环空转） */
+  gBS->SetWatchdogTimer (0, 0, 0, NULL);
   mItemCount = 0;
+  AddNavigation (MenuUp, L"Scanning volumes...");
+  DrawMenu (0);
+  BindInput ();
+  DbyDiagAppend (L"[R47] CollectBootItems begin\r\n");
   CollectBootItems ();
-  Total = TotalItemCount ();
-  if (Selected >= Total) {
-    Selected = 0;
+  DbyDiagAppend (L"[R47] CollectBootItems done\r\n");
+  mVolume = NULL;
+  if (!EFI_ERROR (gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &mPoll))) {
+    if (EFI_ERROR (gBS->SetTimer (mPoll, TimerPeriodic, POLL_STALL_US * 10))) {
+      gBS->CloseEvent (mPoll);
+      mPoll = NULL;
+    }
   }
 
-  for ( ; ; ) {
+  for (;;) {
+    Total = TotalItemCount ();
     DrawMenu (Selected);
     GotKey = WaitForKey (&Key);
     if (!GotKey) {
-      return EFI_SUCCESS;
+      continue;
+    }
+    if (Key.ScanCode == SCAN_ESC || Key.UnicodeChar == CHAR_BACKSPACE) {
+      if (mVolume != NULL) {
+        OpenBrowserItem (&mItems[0]);
+        if (mVolume == NULL) {
+          CollectBootItems ();
+        }
+        Selected = 0;
+      }
+      continue;
     }
 
     if (Key.ScanCode == DBY_LOG_SCAN_CODE) {
-      mShowLogView = TRUE;
       RunLogView ();
-      mShowLogView = FALSE;
       continue;
     }
 
-    if ((Key.UnicodeChar == CHAR_BACKSPACE) || ((Key.ScanCode == SCAN_ESC) && mShowLogView)) {
-      mShowLogView = FALSE;
+    if (Key.ScanCode == SCAN_UP || Key.ScanCode == SCAN_LEFT) {
+      Selected = (Selected == 0) ? Total - 1 : Selected - 1;
       continue;
     }
 
-    if (Key.ScanCode == SCAN_UP) {
-      Selected = (Selected == 0) ? (Total - 1) : (Selected - 1);
-      continue;
-    }
-
-    if (Key.ScanCode == SCAN_DOWN) {
+    if (Key.ScanCode == SCAN_DOWN || Key.ScanCode == SCAN_RIGHT) {
       Selected = (Selected + 1) % Total;
       continue;
     }
 
-    if ((Key.UnicodeChar == CHAR_CARRIAGE_RETURN) || (Key.ScanCode == SCAN_ESC)) {
-      break;
+    if (Key.UnicodeChar != CHAR_CARRIAGE_RETURN) {
+      continue;
+    }
+
+    if (Selected == mItemCount) {
+      RunLogView ();
+    } else if (Selected > mItemCount) {
+      if (mPoll != NULL) {
+        gBS->CloseEvent (mPoll);
+      }
+      gST->ConOut->EnableCursor (gST->ConOut, TRUE);
+      return EFI_SUCCESS;
+    } else if (mItems[Selected].Kind == MenuFile || mItems[Selected].Kind == MenuTooLong) {
+      ShowNotice (L"Select an .efi file to boot.");
+    } else if (mItems[Selected].Kind != MenuEfi) {
+      BOOLEAN NextBatch = mItems[Selected].Kind == MenuNext;
+      BOOLEAN Entering = mItems[Selected].Kind == MenuFolder || mItems[Selected].Kind == MenuVolume;
+      OpenBrowserItem (&mItems[Selected]);
+      if (mVolume == NULL) {
+        CollectBootItems ();
+      }
+      if (NextBatch && mItemCount > 2) {
+        Selected = 2;
+      } else {
+        Selected = Entering && mItemCount > 1 ? 1 : 0;
+      }
+    } else {
+      Status = LaunchFileItem (ImageHandle, Selected);
+      ShowNotice (EFI_ERROR (Status) ? L"EFI launch failed. Returning to menu." :
+                                      L"EFI returned to the boot menu.");
+      gBS->SetWatchdogTimer (0, 0, 0, NULL);
+      BindInput ();
+      if (mVolume != NULL) {
+        BrowseDirectory ();
+      } else {
+        CollectBootItems ();
+      }
+      if (Selected >= TotalItemCount ()) {
+        Selected = 0;
+      }
     }
   }
-
-  return EFI_SUCCESS;
 }

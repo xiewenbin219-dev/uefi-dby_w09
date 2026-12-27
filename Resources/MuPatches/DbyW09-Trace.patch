@@ -1,0 +1,303 @@
+--- a/MdeModulePkg/Bus/Sd/SdDxe/SdBlockIo.c
++++ b/MdeModulePkg/Bus/Sd/SdDxe/SdBlockIo.c
+@@ -654,7 +654,13 @@
+   // Start to execute data transfer. The max block number in single cmd is 65535 blocks.
+   //
+   Remaining = BlockNum;
++  // Keep each controller command at the protocol limit. Large WIM reads
++  // are split into bounded chunks so the transfer can report progress.
+   MaxBlock  = 0xFFFF;
++  UINT64 TotalBlocks = BlockNum;
++  UINTN ChunkNumber = 0;
++  BOOLEAN TraceLargeRead = IsRead && ((Token == NULL) || (Token->Event == NULL)) &&
++                           (BlockNum > 0xFFFF);
+ 
+   while (Remaining > 0) {
+     if (Remaining <= MaxBlock) {
+@@ -687,6 +693,12 @@
+     Lba       += BlockNum;
+     Buffer     = (UINT8 *)Buffer + BufferSize;
+     Remaining -= BlockNum;
++    ChunkNumber++;
++    if (TraceLargeRead && (((ChunkNumber % 4) == 0) || (Remaining == 0))) {
++      UINT64 CompletedBytes = (TotalBlocks - Remaining) * BlockSize;
++      DEBUG ((DEBUG_ERROR, "R42 SD progress %lu/%lu bytes LBA=%lx\n",
++              CompletedBytes, TotalBlocks * BlockSize, Lba - BlockNum));
++    }
+   }
+ 
+   return Status;
+@@ -757,9 +769,24 @@
+   EFI_STATUS  Status;
+   SD_DEVICE   *Device;
+ 
++  STATIC UINTN  LargeReads;
++  BOOLEAN       Trace;
++
+   Device = SD_DEVICE_DATA_FROM_BLKIO (This);
+ 
++  Trace = FALSE;
++  if (BufferSize >= SIZE_1MB) {
++    LargeReads++;
++    Trace = (LargeReads <= 6) || ((LargeReads & (LargeReads - 1)) == 0);
++  }
++  if (Trace) {
++    DEBUG ((DEBUG_ERROR, "R42 SD #%u LBA=%lx bytes=%lu\n", (UINT32)LargeReads, Lba, (UINT64)BufferSize));
++  }
++
+   Status = SdReadWrite (Device, MediaId, Lba, Buffer, BufferSize, TRUE, NULL);
++  if (Trace || EFI_ERROR (Status)) {
++    DEBUG ((DEBUG_ERROR, "R42 SD LBA=%lx %r\n", Lba, Status));
++  }
+   return Status;
+ }
+ 
+--- a/MdeModulePkg/Core/Dxe/DxeMain.h
++++ b/MdeModulePkg/Core/Dxe/DxeMain.h
+@@ -259,6 +259,7 @@
+ 
+ extern EFI_GUID                   *gDxeCoreFileName;
+ extern EFI_LOADED_IMAGE_PROTOCOL  *gDxeCoreLoadedImage;
++extern BOOLEAN                    gDbyTraceLoader;
+ 
+ extern EFI_MEMORY_TYPE_INFORMATION  gMemoryTypeInformation[EfiMaxMemoryType + 1];
+ extern BOOLEAN                      mMemoryTypeInformationInitialized;
+--- a/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
++++ b/MdeModulePkg/Core/Dxe/DxeMain/DxeMain.c
+@@ -781,6 +781,8 @@
+   )
+ {
+   EFI_STATUS  Status;
++  EFI_STATUS  ImageStatus;
++  EFI_LOADED_IMAGE_PROTOCOL  *CallerImage;
+ 
+   //
+   // Notify other drivers of their last chance to use boot services
+@@ -799,7 +801,16 @@
+   //
+   // Terminate memory services if the MapKey matches
+   //
++  CallerImage = NULL;
++  ImageStatus = CoreHandleProtocol (ImageHandle, &gEfiLoadedImageProtocolGuid, (VOID **)&CallerImage);
++  if (!EFI_ERROR (ImageStatus) && (CallerImage != NULL)) {
++    DEBUG ((DEBUG_ERROR, "R44 EBS caller handle=%p base=%p size=%lu device=%p\n", ImageHandle, CallerImage->ImageBase, (UINT64)CallerImage->ImageSize, CallerImage->DeviceHandle));
++  } else {
++    DEBUG ((DEBUG_ERROR, "R44 EBS caller handle=%p loaded-image=%r\n", ImageHandle, ImageStatus));
++  }
++  DEBUG ((DEBUG_ERROR, "R44 ExitBootServices key=%lx\n", (UINT64)MapKey));
+   Status = CoreTerminateMemoryMap (MapKey);
++  DEBUG ((DEBUG_ERROR, "R44 terminate map %r\n", Status));
+   if (EFI_ERROR (Status)) {
+     //
+     // Notify other drivers that ExitBootServices fail
+@@ -814,6 +825,7 @@
+   // Notify other drivers that we are exiting boot services.
+   //
+   CoreNotifySignalList (&gEfiEventExitBootServicesGuid);
++  DEBUG ((DEBUG_ERROR, "R44 EBS stage exit-notify-complete\n"));
+ 
+   //
+   // Report that ExitBootServices() has been called
+@@ -824,16 +836,19 @@
+     );
+ 
+   MemoryProtectionExitBootServicesCallback ();
++  DEBUG ((DEBUG_ERROR, "R44 EBS stage memory-protection-complete\n"));
+ 
+   //
+   // Disable interrupt of Debug timer.
+   //
+   SaveAndSetDebugTimerInterrupt (FALSE);
++  DEBUG ((DEBUG_ERROR, "R44 EBS stage debug-timer-disabled\n"));
+ 
+   //
+   // Disable CPU Interrupts
+   //
+   gCpu->DisableInterrupt (gCpu);
++  DEBUG ((DEBUG_ERROR, "R44 EBS stage cpu-interrupts-disabled\n"));
+ 
+   //
+   // Clear the non-runtime values of the EFI System Table
+@@ -845,6 +860,7 @@
+   gDxeCoreST->ConsoleOutHandle    = NULL;
+   gDxeCoreST->StdErr              = NULL;
+   gDxeCoreST->StandardErrorHandle = NULL;
++  DEBUG ((DEBUG_ERROR, "R44 EBS stage system-table-cleared\n"));
+ 
+   //
+   // Recompute the 32-bit CRC of the EFI System Table
+@@ -856,11 +872,13 @@
+   //
+   ZeroMem (gBS, sizeof (EFI_BOOT_SERVICES));
+   gBS = NULL;
++  DEBUG ((DEBUG_ERROR, "R44 EBS stage boot-services-cleared\n"));
+ 
+   //
+   // Update the AtRuntime field in Runtiem AP.
+   //
+   gRuntime->AtRuntime = TRUE;
++  DEBUG ((DEBUG_ERROR, "R44 EBS return %r\n", Status));
+ 
+   return Status;
+ }
+--- a/MdeModulePkg/Core/Dxe/Event/Event.c
++++ b/MdeModulePkg/Core/Dxe/Event/Event.c
+@@ -680,6 +680,14 @@
+     return EFI_INVALID_PARAMETER;
+   }
+ 
++  if (gDbyTraceLoader) {
++    STATIC UINTN  WaitCount;
++
++    if (WaitCount++ < 4) {
++      DEBUG ((DEBUG_ERROR, "R44 WaitForEvent n=%u pc=%p\n", (UINT32)NumberOfEvents, RETURN_ADDRESS (0)));
++    }
++  }
++
+   for ( ; ;) {
+     for (Index = 0; Index < NumberOfEvents; Index++) {
+       Status = CoreCheckEvent (UserEvents[Index]);
+--- a/MdeModulePkg/Core/Dxe/Image/Image.c
++++ b/MdeModulePkg/Core/Dxe/Image/Image.c
+@@ -1653,6 +1653,9 @@
+   UINTN                      SetJumpFlag;
+   EFI_HANDLE                 Handle;
+ 
++  BOOLEAN  PreviousTrace;
++
++  PreviousTrace = gDbyTraceLoader;
+   Handle = ImageHandle;
+ 
+   Image = CoreLoadedImageInfo (ImageHandle);
+@@ -1742,6 +1745,14 @@
+     // Call the image's entry point
+     //
+     Image->Started = TRUE;
++    if ((Image->Type == EFI_IMAGE_SUBSYSTEM_EFI_APPLICATION) &&
++        (Image->Info.FilePath != NULL) &&
++        (DevicePathType (Image->Info.FilePath) == MEDIA_DEVICE_PATH) &&
++        (DevicePathSubType (Image->Info.FilePath) == MEDIA_FILEPATH_DP))
++    {
++      gDbyTraceLoader = TRUE;
++      DEBUG ((DEBUG_ERROR, "R44 app %p entry %p\n", Image->Info.ImageBase, (VOID *)Image->EntryPoint));
++    }
+     Image->Status  = Image->EntryPoint (ImageHandle, Image->Info.SystemTable);
+ 
+     //
+@@ -1758,6 +1769,7 @@
+     CoreRestoreTpl (Image->Tpl);
+   }
+ 
++  gDbyTraceLoader = PreviousTrace;
+   CoreFreePool (Image->JumpBuffer);
+ 
+   //
+--- a/MdeModulePkg/Core/Dxe/Mem/Page.c
++++ b/MdeModulePkg/Core/Dxe/Mem/Page.c
+@@ -15,6 +15,11 @@
+ // MemoryMap - The current memory map
+ //
+ UINTN  mMemoryMapKey = 0;
++
++// Bound framebuffer output so bulk loader allocations do not dominate boot time.
++BOOLEAN  gDbyTraceLoader;
++STATIC UINTN    mLoaderAllocations;
++STATIC UINTN    mLoaderMaps;
+ 
+ #define MAX_MAP_DEPTH  6
+ 
+@@ -685,7 +690,7 @@
+     }
+ 
+     if ((Link == &gMemoryMap) || (Entry == NULL)) {
+-      DEBUG ((DEBUG_ERROR | DEBUG_PAGE, "ConvertPages: failed to find range %lx - %lx\n", Start, End));
++      DEBUG ((DEBUG_ERROR | DEBUG_PAGE, "R44 missing %lx-%lx type=%u change=%u\n", Start, End, (UINT32)NewType, (UINT32)ChangingType));
+       return EFI_NOT_FOUND;
+     }
+ 
+@@ -1284,6 +1289,19 @@
+       return EFI_NOT_FOUND;
+     }
+ 
++    // Neither MMIO nor physical holes can be promoted to RAM.
++    if (gDbyTraceLoader) {
++      EFI_GCD_MEMORY_SPACE_DESCRIPTOR  Space;
++
++      if (!EFI_ERROR (CoreGetMemorySpaceDescriptor (Start, &Space)) &&
++          ((Space.GcdMemoryType == EfiGcdMemoryTypeNonExistent) ||
++           (Space.GcdMemoryType == EfiGcdMemoryTypeMemoryMappedIo)))
++      {
++        DEBUG ((DEBUG_ERROR, "R44 fixed %lx GCD=%u NOT_FOUND\n", Start, (UINT32)Space.GcdMemoryType));
++        return EFI_NOT_FOUND;
++      }
++    }
++
+     //
+     // A driver is allowed to call AllocatePages using an AllocateAddress type.  This type of
+     // AllocatePage request the exact physical address if it is not used.  The existing code
+@@ -1416,6 +1434,11 @@
+                 Memory,
+                 NeedGuard
+                 );
++  if (gDbyTraceLoader && (EFI_ERROR (Status) || (NumberOfPages >= 256)) &&
++      (mLoaderAllocations++ < 12)) {
++    DEBUG ((DEBUG_ERROR, "R44 alloc mode=%u pages=%lu %r base=%lx\n", (UINT32)Type, (UINT64)NumberOfPages, Status, (UINT64)((EFI_ERROR (Status) || (Memory == NULL)) ? 0 : *Memory)));
++  }
++
+   if (!EFI_ERROR (Status)) {
+     CoreUpdateProfile (
+       (EFI_PHYSICAL_ADDRESS)(UINTN)RETURN_ADDRESS (0),
+@@ -2331,6 +2354,9 @@
+   CoreReleaseGcdMemoryLock ();
+ 
+   *MemoryMapSize = BufferSize;
++  if (gDbyTraceLoader && (mLoaderMaps++ < 6)) {
++    DEBUG ((DEBUG_ERROR, "R44 GetMemoryMap %r bytes=%lu\n", Status, (UINT64)BufferSize));
++  }
+ 
+   DEBUG_CODE (
+     DumpGuardedMemoryBitmap ();
+@@ -2423,10 +2449,43 @@
+   EFI_STATUS  Status;
+   LIST_ENTRY  *Link;
+   MEMORY_MAP  *Entry;
++  UINT32      EntryCountByType[EfiMaxMemoryType];
++  UINT64      PageCountByType[EfiMaxMemoryType];
++  UINT32      EntryCount;
++  UINT32      ClassifiedEntryCount;
++  UINT32      UnclassifiedEntryCount;
++  UINTN       TypeIndex;
+ 
+   Status = EFI_SUCCESS;
+ 
+   CoreAcquireMemoryLock ();
++
++  DEBUG ((DEBUG_ERROR, "R44 EBS map walk begin key=%lx current=%lx\n", (UINT64)MapKey, (UINT64)mMemoryMapKey));
++
++  ZeroMem (EntryCountByType, sizeof (EntryCountByType));
++  ZeroMem (PageCountByType, sizeof (PageCountByType));
++  EntryCount = 0;
++  ClassifiedEntryCount = 0;
++  UnclassifiedEntryCount = 0;
++  for (Link = gMemoryMap.ForwardLink; Link != &gMemoryMap; Link = Link->ForwardLink) {
++    Entry = CR (Link, MEMORY_MAP, Link, MEMORY_MAP_SIGNATURE);
++    EntryCount++;
++    if (Entry->Type < EfiMaxMemoryType) {
++      ClassifiedEntryCount++;
++      EntryCountByType[Entry->Type]++;
++      PageCountByType[Entry->Type] += RShiftU64 (Entry->End - Entry->Start + 1, EFI_PAGE_SHIFT);
++    } else {
++      UnclassifiedEntryCount++;
++      DEBUG ((DEBUG_ERROR, "R44 EBS nonstandard type=%x range=%lx-%lx pages=%lu\n", (UINT32)Entry->Type, Entry->Start, Entry->End, (UINT64)RShiftU64 (Entry->End - Entry->Start + 1, EFI_PAGE_SHIFT)));
++    }
++  }
++
++  DEBUG ((DEBUG_ERROR, "R44 EBS map walk complete entries=%u standard=%u nonstandard=%u key=%lx current=%lx\n", EntryCount, ClassifiedEntryCount, UnclassifiedEntryCount, (UINT64)MapKey, (UINT64)mMemoryMapKey));
++  for (TypeIndex = 0; TypeIndex < EfiMaxMemoryType; TypeIndex++) {
++    if (EntryCountByType[TypeIndex] != 0) {
++      DEBUG ((DEBUG_ERROR, "R44 EBS type=%u entries=%u pages=%lu\n", (UINT32)TypeIndex, EntryCountByType[TypeIndex], PageCountByType[TypeIndex]));
++    }
++  }
+ 
+   if (MapKey == mMemoryMapKey) {
+     //

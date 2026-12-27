@@ -45,6 +45,8 @@
 !include KonaPkg/KonaPkg.dsc.inc
 
 [PcdsFixedAtBuild]
+  # DBY DRAM starts at 2 GiB. Allocate relocatable images in available RAM.
+  gEfiMdeModulePkgTokenSpaceGuid.PcdImageLargeAddressLoad|FALSE
   #
   # DDR Memory
   #
@@ -228,6 +230,7 @@
   MdeModulePkg/Bus/Sd/SdDxe/SdDxe.inf
   dby_w09Pkg/Drivers/DbySdccDxe/DbySdccDxe.inf
   dby_w09Pkg/Drivers/DbyMiscClearDxe/DbyMiscClearDxe.inf
+  dby_w09Pkg/Drivers/DbySdPolicyDxe/DbySdPolicyDxe.inf
   dby_w09Pkg/Drivers/DbyBootRegDxe/DbyBootRegDxe.inf
   dby_w09Pkg/Applications/DbyBootSelector/DbyBootSelector.inf
 

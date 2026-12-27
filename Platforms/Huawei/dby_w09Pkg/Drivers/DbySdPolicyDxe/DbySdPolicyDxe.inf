@@ -1,0 +1,29 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+[Defines]
+  INF_VERSION = 0x00010005
+  BASE_NAME = DbySdPolicyDxe
+  FILE_GUID = A5F30698-0B5D-492D-A794-1BA1C83A91B1
+  MODULE_TYPE = DXE_DRIVER
+  ENTRY_POINT = DbySdPolicyEntry
+
+[Sources]
+  DbySdPolicyDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEdkiiSdMmcOverrideProtocolGuid
+  gEdkiiNonDiscoverableDeviceProtocolGuid
+
+[Guids]
+  gEdkiiNonDiscoverableSdhciDeviceGuid
+
+[Depex]
+  TRUE

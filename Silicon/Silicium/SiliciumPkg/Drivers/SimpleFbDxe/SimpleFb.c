@@ -69,6 +69,8 @@ STATIC UINTN   mBpp;       // 每像素字节数
 STATIC UINT32  mScale;     // 生效的放大倍数（FB_SCALE 不整除时退化为 1）
 STATIC UINT8  *mLogicalFb; // 逻辑画布内存缓冲（Blt 真正写的地方）
 STATIC UINTN   mLogicSize; // 逻辑缓冲字节数
+STATIC FRAME_BUFFER_CONFIGURE *mPhysicalFrameBufferConfiguration;
+STATIC BOOLEAN mPhysicalGopMode;
 
 //
 // [DBY-W09 PHYFB v1] SimpleFbDxe -> DarwinBoot 私有协议：
@@ -90,6 +92,7 @@ typedef struct {
   UINT32  Rotation;    // 逻辑->物理旋转角（0/90/270）
   UINT32  LogicalW;    // GOP 侧逻辑几何（仅参考）
   UINT32  LogicalH;
+  EFI_STATUS (EFIAPI *SetPhysicalMode)(BOOLEAN Enable);
 } DBY_PHYFB_INFO;
 
 STATIC EFI_GUID gDbyPhyFbInfoProtocolGuid = {
@@ -251,14 +254,26 @@ FrameBufferGopBlt (
   // Raise TPL Level
   Tpl = gBS->RaiseTPL (TPL_NOTIFY);
 
-  // Draw to the logical buffer first（FrameBufferBltLib 的快路径原样保留）
-  Status = FrameBufferBlt (FrameBufferConfiguration, BltBuffer, BltOperation, SourceX, SourceY, DestinationX, DestinationY, Width, Height, Delta);
+  // UEFI menus use the rotated shadow canvas. For OS handoff, GOP exposes the
+  // scanned-out physical framebuffer so the loader can keep drawing after EBS.
+  Status = FrameBufferBlt (
+             mPhysicalGopMode ? mPhysicalFrameBufferConfiguration : FrameBufferConfiguration,
+             BltBuffer,
+             BltOperation,
+             SourceX,
+             SourceY,
+             DestinationX,
+             DestinationY,
+             Width,
+             Height,
+             Delta
+             );
 
   //
   // 只有"往屏幕上写"的三种操作需要摊到物理缓冲；
   // EfiBltVideoToBltBuffer 是读屏，不写。
   //
-  if (!EFI_ERROR (Status)) {
+  if (!EFI_ERROR (Status) && !mPhysicalGopMode) {
     switch (BltOperation) {
       case EfiBltVideoFill:
       case EfiBltBufferToVideo:
@@ -268,6 +283,26 @@ FrameBufferGopBlt (
 
       default:
         break;
+    }
+  } else if (!EFI_ERROR (Status) && (BltOperation != EfiBltVideoToBltBuffer)) {
+    UINTN  Row;
+    UINTN  Pitch;
+
+    Pitch = (UINTN)mPanelW * mBpp;
+    for (Row = DestinationY; Row < DestinationY + Height && Row < mPanelH; Row++) {
+      if (DestinationX < mPanelW) {
+        UINTN  FlushWidth;
+
+        FlushWidth = Width;
+        if (FlushWidth > mPanelW - DestinationX) {
+          FlushWidth = mPanelW - DestinationX;
+        }
+
+        WriteBackInvalidateDataCacheRange (
+          mPhysFb + Row * Pitch + DestinationX * mBpp,
+          FlushWidth * mBpp
+          );
+      }
     }
   }
 
@@ -366,7 +401,7 @@ SetFrameBufferModeDetails (
 
   // Set Frame Buffer Range（报物理真值：这块内存是 ABL 交下来的）
   mFrameBuffer.Mode->FrameBufferBase = BaseAddress;
-  mFrameBuffer.Mode->FrameBufferSize = (UINT32)((UINTN)mPanelW * mPanelH * mBpp);
+  mFrameBuffer.Mode->FrameBufferSize = (UINTN)mPanelW * mPanelH * mBpp;
 
   // Set Mode Info Version
   mFrameBuffer.Mode->Info->Version = 0;
@@ -434,6 +469,92 @@ CreateFrameBufferConfig (IN EFI_PHYSICAL_ADDRESS BaseAddress)
   return EFI_SUCCESS;
 }
 
+STATIC
+EFI_STATUS
+CreatePhysicalFrameBufferConfig (
+  VOID
+  )
+{
+  EFI_STATUS                         Status;
+  EFI_GRAPHICS_OUTPUT_MODE_INFORMATION  PhysicalInfo;
+  UINTN                              ConfigSize;
+
+  ZeroMem (&PhysicalInfo, sizeof (PhysicalInfo));
+  PhysicalInfo.Version              = 0;
+  PhysicalInfo.HorizontalResolution = mPanelW;
+  PhysicalInfo.VerticalResolution   = mPanelH;
+  PhysicalInfo.PixelsPerScanLine    = mPanelW;
+  if (mBpp == 4) {
+    PhysicalInfo.PixelFormat = PixelBlueGreenRedReserved8BitPerColor;
+  } else if (mBpp == 3) {
+    PhysicalInfo.PixelFormat                   = PixelBitMask;
+    PhysicalInfo.PixelInformation.RedMask      = 0x00FF0000;
+    PhysicalInfo.PixelInformation.GreenMask    = 0x0000FF00;
+    PhysicalInfo.PixelInformation.BlueMask     = 0x000000FF;
+    PhysicalInfo.PixelInformation.ReservedMask = 0x00000000;
+  } else if (mBpp == 2) {
+    PhysicalInfo.PixelFormat                   = PixelBitMask;
+    PhysicalInfo.PixelInformation.RedMask      = 0x0000F800;
+    PhysicalInfo.PixelInformation.GreenMask    = 0x000007E0;
+    PhysicalInfo.PixelInformation.BlueMask     = 0x0000001F;
+    PhysicalInfo.PixelInformation.ReservedMask = 0x00000000;
+  } else {
+    return EFI_UNSUPPORTED;
+  }
+
+  ConfigSize = 0;
+  Status = FrameBufferBltConfigure ((VOID *)mPhysFb, &PhysicalInfo, NULL, &ConfigSize);
+  if ((Status != RETURN_BUFFER_TOO_SMALL) || (ConfigSize == 0)) {
+    return EFI_ERROR (Status) ? Status : EFI_OUT_OF_RESOURCES;
+  }
+
+  mPhysicalFrameBufferConfiguration = AllocatePool (ConfigSize);
+  if (mPhysicalFrameBufferConfiguration == NULL) {
+    return EFI_OUT_OF_RESOURCES;
+  }
+
+  Status = FrameBufferBltConfigure ((VOID *)mPhysFb, &PhysicalInfo, mPhysicalFrameBufferConfiguration, &ConfigSize);
+  return Status;
+}
+
+STATIC
+EFI_STATUS
+EFIAPI
+SetPhysicalGopMode (
+  IN BOOLEAN  Enable
+  )
+{
+  if ((mFrameBuffer.Mode == NULL) || (mFrameBuffer.Mode->Info == NULL) || (mLogicalFb == NULL) || (mPhysFb == NULL)) {
+    return EFI_NOT_READY;
+  }
+
+  if (Enable && (mPhysicalFrameBufferConfiguration == NULL)) {
+    return EFI_NOT_READY;
+  }
+
+  if (Enable) {
+    // Leave the currently displayed menu pixels in place, then expose the
+    // actual scanout range and native panel geometry to the OS loader.
+    RotateFlush (0, 0, mLogW, mLogH);
+    mFrameBuffer.Mode->FrameBufferBase = (EFI_PHYSICAL_ADDRESS)(UINTN)mPhysFb;
+    mFrameBuffer.Mode->FrameBufferSize = (UINTN)mPanelW * mPanelH * mBpp;
+    mFrameBuffer.Mode->Info->HorizontalResolution = mPanelW;
+    mFrameBuffer.Mode->Info->VerticalResolution   = mPanelH;
+    mFrameBuffer.Mode->Info->PixelsPerScanLine    = mPanelW;
+    mPhysicalGopMode = TRUE;
+  } else {
+    mFrameBuffer.Mode->FrameBufferBase = (EFI_PHYSICAL_ADDRESS)(UINTN)mLogicalFb;
+    mFrameBuffer.Mode->FrameBufferSize = (UINTN)mPanelW * mPanelH * mBpp;
+    mFrameBuffer.Mode->Info->HorizontalResolution = mLogW;
+    mFrameBuffer.Mode->Info->VerticalResolution   = mLogH;
+    mFrameBuffer.Mode->Info->PixelsPerScanLine    = mLogW;
+    mPhysicalGopMode = FALSE;
+  }
+
+  WriteBackInvalidateDataCacheRange (mPhysFb, (UINTN)mPanelW * mPanelH * mBpp);
+  return EFI_SUCCESS;
+}
+
 VOID
 FreeMemoryBuffers ()
 {
@@ -455,6 +576,10 @@ FreeMemoryBuffers ()
   // Free Buffer
   if (mLogicalFb != NULL) {
     FreePool (mLogicalFb);
+  }
+
+  if (mPhysicalFrameBufferConfiguration != NULL) {
+    FreePool (mPhysicalFrameBufferConfiguration);
   }
 }
 
@@ -545,6 +670,11 @@ RegisterFrameBuffer (
     goto cleanup;
   }
 
+  Status = CreatePhysicalFrameBufferConfig ();
+  if (EFI_ERROR (Status)) {
+    goto cleanup;
+  }
+
   // 清屏：逻辑缓冲与物理缓冲都清黑（物理那块是 ABL 留下的脏数据）
   ZeroMem (mLogicalFb, mLogicSize);
   ZeroMem ((VOID *)mPhysFb, (UINTN)mPanelW * mPanelH * mBpp);
@@ -576,6 +706,7 @@ RegisterFrameBuffer (
       Phy->Rotation   = FB_ROT_DIR;
       Phy->LogicalW   = mLogW;
       Phy->LogicalH   = mLogH;
+      Phy->SetPhysicalMode = SetPhysicalGopMode;
       gBS->InstallProtocolInterface (
              &mPhyFbInfoHandle,
              &gDbyPhyFbInfoProtocolGuid,

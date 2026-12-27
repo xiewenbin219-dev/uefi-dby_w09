@@ -14,8 +14,12 @@
 
 [Sources]
   DbyBootSelector.c
+  FileBrowser.h
+  BootGraphics.h
+  MenuFont.h
 
 [Packages]
+  SiliciumPkg/SiliciumPkg.dec
   MdePkg/MdePkg.dec
   MdeModulePkg/MdeModulePkg.dec
 
@@ -34,6 +38,8 @@
   NonDiscoverableDeviceRegistrationLib
 
 [Protocols]
+  gKeypadDeviceProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
   gEfiDriverBindingProtocolGuid
   gEfiDevicePathProtocolGuid
   gEfiPciIoProtocolGuid
@@ -56,6 +62,7 @@
   gEfiCpuArchProtocolGuid
 
 [Guids]
+  gEfiEventPreReadyToBootGuid
   gEfiGlobalVariableGuid
   gEfiFileInfoGuid
   #
